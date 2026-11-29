@@ -180,6 +180,28 @@ static void parsec_device_task_t_constructor(parsec_gpu_task_t *gpu_task)
 }
 PARSEC_OBJ_CLASS_INSTANCE(parsec_gpu_task_t, parsec_list_item_t,
                           parsec_device_task_t_constructor, NULL);
+/**
+ * Set the status of @p task, whose device task @p gpu_task completed on the device, before
+ * the task is handed back to the scheduler. Must be called before @p gpu_task is released.
+ * A task that asked to run its hook again (reschedule_hook) goes back to the HOOK status:
+ * its load is removed from the device, as __parsec_execute counts it again, and it is not
+ * counted as executed yet.
+ */
+static inline void
+parsec_device_set_completed_status( parsec_device_gpu_module_t *gpu_device,
+                                    parsec_gpu_task_t          *gpu_task,
+                                    parsec_task_t              *task )
+{
+    if( gpu_task->reschedule_hook ) {
+        task->status = PARSEC_TASK_STATUS_HOOK;
+        parsec_atomic_fetch_add_int64(&gpu_device->super.device_load, -task->load);
+        assert(gpu_device->super.device_load >= 0);
+    } else {
+        task->status = PARSEC_TASK_STATUS_COMPLETE;
+        gpu_device->super.executed_tasks++;
+    }
+}
+
 static inline int
 parsec_device_check_space_needed(parsec_device_gpu_module_t *gpu_device,
                                  parsec_gpu_task_t *gpu_task)
@@ -4354,12 +4376,13 @@ parsec_device_kernel_scheduler_split( parsec_device_gpu_module_t *gpu_device,
                     PARSEC_LIST_ITEM_SINGLETON(iter);
                     task = iter->ec;
                     bool d2d_complete = (PARSEC_GPU_TASK_TYPE_D2D_COMPLETE == iter->task_type);
+                    if( !d2d_complete ) {
+                        parsec_device_set_completed_status(gpu_device, iter, task);
+                    }
                     cnt += parsec_device_release_gpu_tasks(gpu_device, iter);
                     if( d2d_complete ) {
                         free(task);
                     } else {
-                        task->status = PARSEC_TASK_STATUS_COMPLETE;
-                        gpu_device->super.executed_tasks++;
                         PARSEC_LIST_ITEM_SINGLETON(task);
                         if( NULL == task_ring )
                             task_ring = task;
@@ -4668,14 +4691,13 @@ parsec_device_kernel_scheduler( parsec_device_module_t *module,
             bool d2d_complete = (iter->task_type == PARSEC_GPU_TASK_TYPE_D2D_COMPLETE);
             if (!d2d_complete) {
                 parsec_device_kernel_epilog( gpu_device, iter );
+                parsec_device_set_completed_status(gpu_device, iter, task);
             }
             /* release the GPU task before its parent task, see parsec_device_release_gpu_tasks() */
             cnt += parsec_device_release_gpu_tasks(gpu_device, iter);
             if (d2d_complete) {
                 free( task );
             } else {
-                task->status = PARSEC_TASK_STATUS_COMPLETE;
-                gpu_device->super.executed_tasks++;
                 PARSEC_LIST_ITEM_SINGLETON(task);
                 if (NULL == task_ring) {
                     task_ring = task;

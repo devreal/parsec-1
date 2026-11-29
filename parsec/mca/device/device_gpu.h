@@ -106,6 +106,8 @@ typedef int (parsec_stage_out_function_t)(parsec_gpu_task_t        *gtask,
  */
 /* parsec_gpu_task_t has nothing_queued, see below */
 #define PARSEC_GPU_TASK_HAS_NOTHING_QUEUED 1
+/* parsec_gpu_task_t has reschedule_hook, see below */
+#define PARSEC_GPU_TASK_HAS_RESCHEDULE_HOOK 1
 
 struct parsec_gpu_task_s {
     parsec_list_item_t                     list_item;
@@ -126,6 +128,12 @@ struct parsec_gpu_task_s {
                                                            *   the stream: the execution stage then completes without
                                                            *   recording an event (see parsec_device_skip_empty_events).
                                                            *   Cleared by the runtime after each submission. */
+    uint8_t                                reschedule_hook; /**< set by the submit function when the task still has
+                                                           *   work to do on the host once its device work completed:
+                                                           *   the device then hands the task back to the scheduler
+                                                           *   with status PARSEC_TASK_STATUS_HOOK instead of completing
+                                                           *   it, so that its hook runs again on a worker thread (and
+                                                           *   may submit it to the device again). */
     const void                            *batch_key; /**< identifies the batch group of the task: tasks with the
                                                        *   same non-NULL key move together through the device
                                                        *   stages and compete for a single batch. If NULL, tasks
