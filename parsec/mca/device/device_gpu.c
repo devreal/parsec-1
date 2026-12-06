@@ -417,14 +417,10 @@ void parsec_device_dump_exec_stream(parsec_gpu_exec_stream_t* exec_stream)
         parsec_debug_verbose(0, parsec_gpu_output_stream,
                              "    %d: %s", i, parsec_task_snprintf(task_str, 128, exec_stream->tasks[i]->ec));
     }
-    if( NULL != exec_stream->batch_waiting ) {
-        parsec_debug_verbose(0, parsec_gpu_output_stream,
-                             "    waiting batch of %d tasks headed by %s",
-                             parsec_gpu_task_batch_size(exec_stream->batch_waiting),
-                             parsec_task_snprintf(task_str, 128, exec_stream->batch_waiting->ec));
-    }
     /* Don't yet dump the fifo_pending queue */
 }
+
+static void parsec_device_dump_exec_ready(parsec_device_gpu_module_t* gpu_device);
 
 void parsec_device_dump_gpu_state(parsec_device_gpu_module_t* gpu_device)
 {
@@ -448,6 +444,7 @@ void parsec_device_dump_gpu_state(parsec_device_gpu_module_t* gpu_device)
     for( i = 0; i < gpu_device->num_exec_streams; i++ ) {
         parsec_device_dump_exec_stream(gpu_device->exec_stream[i]);
     }
+    parsec_device_dump_exec_ready(gpu_device);
     if( !parsec_list_nolock_is_empty(&gpu_device->gpu_mem_lru) ) {
         parsec_output(parsec_gpu_output_stream, "#\n# LRU list\n#\n");
         i = 0;
@@ -2128,30 +2125,19 @@ parsec_gpu_stream_is_exec(parsec_device_gpu_module_t *gpu_device,
     return (stream != gpu_device->exec_stream[0]) && (stream != gpu_device->exec_stream[1]);
 }
 
+static void
+parsec_device_exec_ready_push(parsec_device_gpu_module_t *gpu_device,
+                              parsec_gpu_task_t *task);
+
 static inline void
 parsec_gpu_stream_push_pending(parsec_device_gpu_module_t *gpu_device,
                                parsec_gpu_exec_stream_t *stream,
                                parsec_gpu_task_t *task)
 {
-    /* Execution streams keep the batchable tasks apart from the other tasks, so
-     * that their submission can be delayed without delaying the other tasks (see
-     * parsec_device_exec_stream_grab()). Both queues keep the arrival order. */
+    /* Tasks headed for the execution stage are not bound to an execution stream:
+     * they wait in the device-wide exec_ready table until a stream takes them. */
     if( parsec_gpu_stream_is_exec(gpu_device, stream) ) {
-        bool can_batch = parsec_mca_device_type_supports_batch(gpu_device->super.type);
-        parsec_gpu_task_t *next;
-        do {
-            next = (parsec_gpu_task_t*)parsec_list_item_ring_chop(&task->list_item);
-            PARSEC_LIST_ITEM_SINGLETON(&task->list_item);
-            if( task->task_type != PARSEC_GPU_TASK_TYPE_KERNEL ) {
-                parsec_list_nolock_push_front(stream->fifo_pending, &task->list_item);
-            } else if( can_batch &&
-                       parsec_gpu_task_selected_chore_allows_batch(task->ec, (parsec_device_module_t*)gpu_device) ) {
-                parsec_list_nolock_push_back(stream->fifo_batch, &task->list_item);
-            } else {
-                parsec_list_nolock_push_back(stream->fifo_pending, &task->list_item);
-            }
-            task = next;
-        } while( NULL != task );
+        parsec_device_exec_ready_push(gpu_device, task);
         return;
     }
     /* A completed batched kernel returns a proper task ring. Preserve that
@@ -2223,6 +2209,198 @@ static inline int parsec_gpu_task_same_batch(parsec_gpu_task_t *task1, parsec_gp
     return 1;
 }
 
+/*
+ * Kernels waiting for an execution stream.
+ *
+ * Kernels that completed the stage-in are not bound to an execution stream up
+ * front: they wait in the exec_ready table of the device until an execution
+ * stream takes them (see parsec_device_exec_ready_grab()). Batchable kernels are
+ * kept per batch group (see parsec_gpu_task_same_batch()), so that a batch head
+ * collects the tasks of its group from a single queue, and a head parked by
+ * PARSEC_HOOK_RETURN_BATCH_WAIT waits in its group. The other kernels share a
+ * single queue. Only the thread managing the device accesses the table.
+ */
+typedef struct parsec_gpu_batch_group_s {
+    struct parsec_gpu_batch_group_s *next;
+    const void        *batch_key;  /* key of the group, or NULL if grouped by hook */
+    parsec_hook_t     *hook;       /* hook of the selected incarnation, if grouped by hook */
+    int32_t            chore;      /* selected incarnation, if grouped by hook */
+    int32_t            nb_tasks;   /* number of tasks in tasks */
+    parsec_list_t      tasks;      /* tasks of the group waiting for an execution stream, in arrival order */
+    parsec_gpu_task_t *parked;     /* head (with its followers) parked by PARSEC_HOOK_RETURN_BATCH_WAIT */
+    uint64_t           visit;      /* visit of the execution streams during which the head was parked */
+} parsec_gpu_batch_group_t;
+
+typedef struct parsec_gpu_exec_ready_s {
+    parsec_list_t             tasks;        /* kernels that cannot be batched, in arrival order */
+    parsec_gpu_batch_group_t *groups;       /* groups with waiting tasks or a parked head */
+    parsec_gpu_batch_group_t *free_groups;  /* recycled groups */
+    int32_t                   nb_tasks;     /* tasks waiting, parked batches excluded */
+    uint64_t                  visit;        /* counts the visits of the execution streams */
+} parsec_gpu_exec_ready_t;
+
+static parsec_gpu_exec_ready_t*
+parsec_device_exec_ready_get(parsec_device_gpu_module_t *gpu_device)
+{
+    parsec_gpu_exec_ready_t *ready = gpu_device->exec_ready;
+
+    if( NULL == ready ) {
+        ready = (parsec_gpu_exec_ready_t*)calloc(1, sizeof(parsec_gpu_exec_ready_t));
+        PARSEC_OBJ_CONSTRUCT(&ready->tasks, parsec_list_t);
+        gpu_device->exec_ready = ready;
+    }
+    return ready;
+}
+
+void
+parsec_device_exec_ready_fini(parsec_device_gpu_module_t *gpu_device)
+{
+    parsec_gpu_exec_ready_t *ready = gpu_device->exec_ready;
+    parsec_gpu_batch_group_t *group;
+
+    if( NULL == ready )
+        return;
+    /* the device is idle: no task is waiting, but groups whose head was resumed
+     * may not have been recycled yet */
+    assert(parsec_list_nolock_is_empty(&ready->tasks));
+    while( NULL != ready->groups ) {
+        group = ready->groups;
+        assert((0 == group->nb_tasks) && (NULL == group->parked));
+        ready->groups = group->next;
+        group->next = ready->free_groups;
+        ready->free_groups = group;
+    }
+    while( NULL != (group = ready->free_groups) ) {
+        ready->free_groups = group->next;
+        PARSEC_OBJ_DESTRUCT(&group->tasks);
+        free(group);
+    }
+    PARSEC_OBJ_DESTRUCT(&ready->tasks);
+    free(ready);
+    gpu_device->exec_ready = NULL;
+}
+
+/* Returns true if @p task belongs to the batch group @p group, see parsec_gpu_task_same_batch() */
+static inline bool
+parsec_device_batch_group_matches(const parsec_gpu_batch_group_t *group,
+                                  parsec_gpu_task_t *task)
+{
+    parsec_task_t *t = task->ec;
+
+    if( (NULL != group->batch_key) || (NULL != task->batch_key) ) {
+        return group->batch_key == task->batch_key;
+    }
+    return (t->selected_chore == group->chore) &&
+           (t->task_class->incarnations[t->selected_chore].hook == group->hook);
+}
+
+/* Find the batch group of @p task in @p ready. If the group has no waiting task
+ * nor parked head, it is created if @p create is true, otherwise NULL is returned. */
+static parsec_gpu_batch_group_t*
+parsec_device_batch_group_find(parsec_gpu_exec_ready_t *ready,
+                               parsec_gpu_task_t *task,
+                               bool create)
+{
+    parsec_gpu_batch_group_t *group;
+    parsec_task_t *t = task->ec;
+
+    for( group = ready->groups; NULL != group; group = group->next ) {
+        if( parsec_device_batch_group_matches(group, task) )
+            return group;
+    }
+    if( !create )
+        return NULL;
+    group = ready->free_groups;
+    if( NULL != group ) {
+        ready->free_groups = group->next;
+    } else {
+        group = (parsec_gpu_batch_group_t*)malloc(sizeof(parsec_gpu_batch_group_t));
+        PARSEC_OBJ_CONSTRUCT(&group->tasks, parsec_list_t);
+    }
+    group->batch_key = task->batch_key;
+    group->chore     = t->selected_chore;
+    group->hook      = t->task_class->incarnations[t->selected_chore].hook;
+    group->nb_tasks  = 0;
+    group->parked    = NULL;
+    group->visit     = 0;
+    group->next      = ready->groups;
+    ready->groups    = group;
+    return group;
+}
+
+/* Recycle @p group if it has no waiting task nor parked head */
+static void
+parsec_device_batch_group_release_if_idle(parsec_gpu_exec_ready_t *ready,
+                                          parsec_gpu_batch_group_t *group)
+{
+    parsec_gpu_batch_group_t **pgroup;
+
+    if( (0 != group->nb_tasks) || (NULL != group->parked) )
+        return;
+    assert(parsec_list_nolock_is_empty(&group->tasks));
+    for( pgroup = &ready->groups; *pgroup != group; pgroup = &(*pgroup)->next )
+        assert(NULL != *pgroup);
+    *pgroup = group->next;
+    group->next = ready->free_groups;
+    ready->free_groups = group;
+}
+
+/* Add @p task (a single task or a task ring) to the tasks waiting for an execution stream */
+static void
+parsec_device_exec_ready_push(parsec_device_gpu_module_t *gpu_device,
+                              parsec_gpu_task_t *task)
+{
+    parsec_gpu_exec_ready_t *ready = parsec_device_exec_ready_get(gpu_device);
+    bool can_batch = parsec_mca_device_type_supports_batch(gpu_device->super.type);
+    parsec_gpu_batch_group_t *group;
+    parsec_gpu_task_t *next;
+
+    do {
+        next = (parsec_gpu_task_t*)parsec_list_item_ring_chop(&task->list_item);
+        PARSEC_LIST_ITEM_SINGLETON(&task->list_item);
+        if( task->task_type != PARSEC_GPU_TASK_TYPE_KERNEL ) {
+            parsec_list_nolock_push_front(&ready->tasks, &task->list_item);
+        } else if( can_batch &&
+                   parsec_gpu_task_selected_chore_allows_batch(task->ec, (parsec_device_module_t*)gpu_device) ) {
+            group = parsec_device_batch_group_find(ready, task, true);
+            parsec_list_nolock_push_back(&group->tasks, &task->list_item);
+            group->nb_tasks++;
+        } else {
+            parsec_list_nolock_push_back(&ready->tasks, &task->list_item);
+        }
+        ready->nb_tasks++;
+        task = next;
+    } while( NULL != task );
+}
+
+static void
+parsec_device_dump_exec_ready(parsec_device_gpu_module_t* gpu_device)
+{
+    parsec_gpu_exec_ready_t *ready = gpu_device->exec_ready;
+    parsec_gpu_batch_group_t *group;
+    char task_str[128];
+    int nb_batchable = 0;
+
+    if( NULL == ready )
+        return;
+    for( group = ready->groups; NULL != group; group = group->next )
+        nb_batchable += group->nb_tasks;
+    parsec_debug_verbose(0, parsec_gpu_output_stream,
+                         "Dev: %d tasks waiting for an execution stream (%d not batchable)",
+                         ready->nb_tasks, ready->nb_tasks - nb_batchable);
+    for( group = ready->groups; NULL != group; group = group->next ) {
+        parsec_debug_verbose(0, parsec_gpu_output_stream,
+                             "    batch group %p/%d: %d tasks waiting", (void*)group->batch_key,
+                             group->chore, group->nb_tasks);
+        if( NULL != group->parked ) {
+            parsec_debug_verbose(0, parsec_gpu_output_stream,
+                                 "    waiting batch of %d tasks headed by %s",
+                                 parsec_gpu_task_batch_size(group->parked),
+                                 parsec_task_snprintf(task_str, 128, group->parked->ec));
+        }
+    }
+}
+
 /* Append the tasks of fifo_pending accepted by callback to batch_head, and
  * account for them in *nb_tasks. Returns PARSEC_SUCCESS, or the negative
  * callback error code (in which case *nb_tasks still accounts for the tasks
@@ -2270,9 +2448,11 @@ parsec_gpu_task_collect_batch(parsec_gpu_exec_stream_t *gpu_stream,
                               void *callback_data)
 {
     parsec_device_gpu_module_t *gpu_device;
+    parsec_gpu_exec_ready_t *ready;
+    parsec_gpu_batch_group_t *group;
     parsec_task_t *head_task;
     parsec_device_module_t *device;
-    int i, first = -1, nb_exec_streams, nb_tasks = 0;
+    int nb_tasks = 0;
     int rc;
 
     assert(NULL != gpu_stream);
@@ -2292,45 +2472,30 @@ parsec_gpu_task_collect_batch(parsec_gpu_exec_stream_t *gpu_stream,
         return nb_tasks;
     }
 
-    /* Start with the pending tasks of the calling stream. Execution streams keep
-     * their batchable tasks in fifo_batch, the other streams in fifo_pending. */
-    rc = parsec_gpu_task_collect_batch_from(gpu_stream->fifo_batch, device, batch_head,
-                                            callback, callback_data, &nb_tasks);
-    if( rc < 0 ) {
-        return rc;
-    }
-    rc = parsec_gpu_task_collect_batch_from(gpu_stream->fifo_pending, device, batch_head,
-                                            callback, callback_data, &nb_tasks);
-    if( rc < 0 ) {
-        return rc;
+    gpu_device = (parsec_device_gpu_module_t*)device;
+    if( !parsec_gpu_stream_is_exec(gpu_device, gpu_stream) ) {
+        rc = parsec_gpu_task_collect_batch_from(gpu_stream->fifo_pending, device, batch_head,
+                                                callback, callback_data, &nb_tasks);
+        return (rc < 0) ? rc : nb_tasks;
     }
 
-    /* Then steal from the other execution streams of the device (exec_stream[2..]).
-     * Tasks pending on an execution stream have completed the push stage, so they
-     * can execute on any execution stream. All pending queues are only accessed
-     * by the thread managing the device. */
-    gpu_device = (parsec_device_gpu_module_t*)device;
-    nb_exec_streams = gpu_device->num_exec_streams - 2;
-    for( i = 0; i < nb_exec_streams; i++ ) {
-        if( gpu_device->exec_stream[2+i] == gpu_stream ) {
-            first = i;
-            break;
-        }
-    }
-    if( first < 0 ) {
-        /* not called from an execution stream, don't steal */
+    /* The candidates are the tasks of batch_head's group waiting for an execution
+     * stream: they completed the stage-in, so they can execute on gpu_stream. The
+     * table is only accessed by the thread managing the device. */
+    ready = gpu_device->exec_ready;
+    if( NULL == ready ) {
         return nb_tasks;
     }
-    for( i = 1; i < nb_exec_streams; i++ ) {
-        parsec_gpu_exec_stream_t *stream = gpu_device->exec_stream[2 + (first + i) % nb_exec_streams];
-        rc = parsec_gpu_task_collect_batch_from(stream->fifo_batch, device, batch_head,
-                                                callback, callback_data, &nb_tasks);
-        if( rc < 0 ) {
-            return rc;
-        }
+    group = parsec_device_batch_group_find(ready, batch_head, false);
+    if( NULL == group ) {
+        return nb_tasks;
     }
-
-    return nb_tasks;
+    rc = parsec_gpu_task_collect_batch_from(&group->tasks, device, batch_head,
+                                            callback, callback_data, &nb_tasks);
+    group->nb_tasks -= nb_tasks;
+    ready->nb_tasks -= nb_tasks;
+    parsec_device_batch_group_release_if_idle(ready, group);
+    return (rc < 0) ? rc : nb_tasks;
 }
 
 static parsec_flow_t parsec_device_d2d_complete_flow = {
@@ -2635,14 +2800,19 @@ parsec_device_callback_complete_push(parsec_device_gpu_module_t   *gpu_device,
 }
 
 /**
- * Returns true if tasks are in flight or pending on @p stream.
+ * Returns true if tasks are in flight on the execution stream @p stream, or
+ * waiting for an execution stream (in which case they will run on @p stream
+ * or on another execution stream soon). The data thread calls this function
+ * without synchronization with the thread managing the device, as a hint only.
  */
 static inline bool
-parsec_device_stream_has_tasks( parsec_gpu_exec_stream_t* stream )
+parsec_device_stream_has_tasks( parsec_device_gpu_module_t* gpu_device,
+                                parsec_gpu_exec_stream_t* stream )
 {
+    parsec_gpu_exec_ready_t *ready = gpu_device->exec_ready;
+
     return (NULL != stream->tasks[stream->end]) ||
-           !parsec_list_nolock_is_empty(stream->fifo_pending) ||
-           !parsec_list_nolock_is_empty(stream->fifo_batch);
+           ((NULL != ready) && (0 != ready->nb_tasks));
 }
 
 /**
@@ -2799,10 +2969,10 @@ parsec_device_stream_grab_ring( parsec_device_gpu_module_t* gpu_device,
 }
 
 /**
- * Returns true if the batchable tasks pending on the execution stream @p stream
- * are delayed: the stream still has work in flight. These tasks could not start
- * before that work completed anyway, and delaying their submission allows the
- * submit function to batch them with the tasks arriving in the meantime.
+ * Returns true if batchable tasks are delayed on the execution stream @p stream:
+ * the stream still has work in flight. The tasks will be submitted on an execution
+ * stream once it drained, and delaying their submission allows the submit function
+ * to batch them with the tasks arriving in the meantime.
  */
 static inline bool
 parsec_device_stream_delay_batch( parsec_gpu_exec_stream_t* stream )
@@ -2810,133 +2980,170 @@ parsec_device_stream_delay_batch( parsec_gpu_exec_stream_t* stream )
     return parsec_gpu_exec_delay_batch && (NULL != stream->tasks[stream->end]);
 }
 
-/**
- * Returns true if a batch head parked by PARSEC_HOOK_RETURN_BATCH_WAIT on one of
- * the execution streams of @p gpu_device belongs to the batch group of @p task
- * (see parsec_gpu_task_same_batch()). The
- * task is then left pending for the parked head to collect, instead of starting
- * a competing batch.
- */
-static inline bool
-parsec_device_batch_is_parked( parsec_device_gpu_module_t* gpu_device,
-                               parsec_gpu_task_t* task )
+/* Returns the number of events in flight on @p stream */
+static inline int
+parsec_device_stream_inflight( parsec_gpu_exec_stream_t* stream )
 {
-    for( int i = 2; i < gpu_device->num_exec_streams; i++ ) {
-        parsec_gpu_task_t *head = gpu_device->exec_stream[i]->batch_waiting;
-        if( (NULL != head) && parsec_gpu_task_same_batch(head, task) )
-            return true;
-    }
-    return false;
+    int n;
+
+    if( NULL == stream->tasks[stream->end] )
+        return 0;
+    n = (stream->start - stream->end + stream->max_events) % stream->max_events;
+    return (0 == n) ? stream->max_events : n;
 }
 
 /**
- * Extract the next task to submit from the pending queues of the execution
- * stream @p stream. The task with the highest priority (the oldest one in case
- * of a tie) at the front of the two queues is selected. If it is batchable and
- * batchable tasks are delayed (see parsec_device_stream_delay_batch()), nothing
- * is submitted: the non-batchable tasks with a lower priority wait as well, so
- * that they don't keep the stream busy and delay the batch further.
- * If it is batchable and a batch head of the same batch group is parked (see
- * parsec_device_batch_is_parked()), or if @p skip_batch is true, the batchable
- * tasks are left pending and only the non-batchable tasks are considered.
+ * Returns true if no other execution stream of @p gpu_device has fewer events in
+ * flight than @p stream. Tasks waiting for an execution stream are handed to the
+ * least loaded streams, so that they spread over the execution streams.
  */
-static inline parsec_gpu_task_t*
-parsec_device_exec_stream_grab( parsec_device_gpu_module_t* gpu_device,
-                                parsec_gpu_exec_stream_t* stream,
-                                bool skip_batch )
+static inline bool
+parsec_device_stream_least_loaded( parsec_device_gpu_module_t* gpu_device,
+                                   parsec_gpu_exec_stream_t* stream )
 {
-    parsec_gpu_task_t *task = NULL, *batch_task = NULL;
-    parsec_list_t *queue = stream->fifo_pending;
-    parsec_list_item_t *item;
+    int inflight = parsec_device_stream_inflight(stream);
 
-    if( !parsec_list_nolock_is_empty(stream->fifo_pending) )
-        task = (parsec_gpu_task_t*)stream->fifo_pending->ghost_element.list_next;
-    if( !skip_batch && !parsec_list_nolock_is_empty(stream->fifo_batch) ) {
-        batch_task = (parsec_gpu_task_t*)stream->fifo_batch->ghost_element.list_next;
-        if( parsec_device_batch_is_parked(gpu_device, batch_task) )
-            batch_task = NULL;
+    if( 0 == inflight )
+        return true;
+    for( int i = 2; i < gpu_device->num_exec_streams; i++ ) {
+        if( (gpu_device->exec_stream[i] != stream) &&
+            (parsec_device_stream_inflight(gpu_device->exec_stream[i]) < inflight) )
+            return false;
     }
-    if( (NULL != batch_task) &&
-        ((NULL == task) ||
-         (batch_task->priority > task->priority) ||
-         ((batch_task->priority == task->priority) && (batch_task->heap_seq < task->heap_seq))) ) {
+    return true;
+}
+
+/* Returns true if @p task1 is to be submitted before @p task2: it has a higher
+ * priority, or the same priority and arrived on the device first. */
+static inline bool
+parsec_gpu_task_goes_first( parsec_gpu_task_t* task1,
+                            parsec_gpu_task_t* task2 )
+{
+    return (task1->priority > task2->priority) ||
+           ((task1->priority == task2->priority) && (task1->heap_seq < task2->heap_seq));
+}
+
+/**
+ * Start a visit of an execution stream, see parsec_device_exec_ready_grab(), and
+ * return its identifier.
+ */
+static inline uint64_t
+parsec_device_exec_ready_visit( parsec_device_gpu_module_t* gpu_device )
+{
+    return ++parsec_device_exec_ready_get(gpu_device)->visit;
+}
+
+/**
+ * Extract the next task to submit on the execution stream @p stream from the
+ * tasks waiting for an execution stream, or return NULL if there is none or if
+ * another execution stream is less loaded (see parsec_device_stream_least_loaded()).
+ *
+ * The candidates are the oldest non-batchable task, and for each batch group its
+ * parked head (unless it was parked or resumed during the current visit @p visit)
+ * or, if no head is parked, its oldest task: tasks of a group with a parked head
+ * are left for the head to collect instead of starting a competing batch. The
+ * candidate with the highest priority (the oldest one in case of a tie) is
+ * selected. If it is batchable and batchable tasks are delayed on @p stream (see
+ * parsec_device_stream_delay_batch()), nothing is submitted: the non-batchable
+ * tasks with a lower priority wait as well, so that they don't keep the
+ * execution streams busy and delay the batch further.
+ */
+static parsec_gpu_task_t*
+parsec_device_exec_ready_grab( parsec_device_gpu_module_t* gpu_device,
+                               parsec_gpu_exec_stream_t* stream,
+                               uint64_t visit )
+{
+    parsec_gpu_exec_ready_t *ready = gpu_device->exec_ready;
+    parsec_gpu_batch_group_t *group, *next, *best_group = NULL;
+    parsec_gpu_task_t *task = NULL, *best = NULL, *candidate;
+
+    if( (NULL == ready) || ((0 == ready->nb_tasks) && (NULL == ready->groups)) )
+        return NULL;
+    if( !parsec_device_stream_least_loaded(gpu_device, stream) )
+        return NULL;
+
+    if( !parsec_list_nolock_is_empty(&ready->tasks) )
+        task = (parsec_gpu_task_t*)ready->tasks.ghost_element.list_next;
+    for( group = ready->groups; NULL != group; group = next ) {
+        next = group->next;
+        if( NULL != group->parked ) {
+            if( group->visit == visit )
+                continue;  /* give the parked head a chance once per visit */
+            candidate = group->parked;
+        } else if( 0 == group->nb_tasks ) {
+            /* The parked head resumed during an earlier visit did not wait again:
+             * the group is not needed anymore. */
+            if( group->visit != visit )
+                parsec_device_batch_group_release_if_idle(ready, group);
+            continue;
+        } else {
+            candidate = (parsec_gpu_task_t*)group->tasks.ghost_element.list_next;
+        }
+        if( (NULL == best) || parsec_gpu_task_goes_first(candidate, best) ) {
+            best = candidate;
+            best_group = group;
+        }
+    }
+
+    if( (NULL != best) && ((NULL == task) || parsec_gpu_task_goes_first(best, task)) ) {
         if( parsec_device_stream_delay_batch(stream) )
             return NULL;
-        queue = stream->fifo_batch;
-    } else if( NULL == task ) {
-        return NULL;
+        if( best == best_group->parked ) {
+            /* the group is not released: if the head waits again, it must not be
+             * resumed again during this visit */
+            best_group->parked = NULL;
+            best_group->visit = visit;
+            return best;
+        }
+        (void)parsec_list_nolock_pop_front(&best_group->tasks);
+        PARSEC_LIST_ITEM_SINGLETON(&best->list_item);
+        best_group->nb_tasks--;
+        ready->nb_tasks--;
+        parsec_device_batch_group_release_if_idle(ready, best_group);
+        return best;
     }
-    item = parsec_list_nolock_pop_front(queue);
-    PARSEC_LIST_ITEM_SINGLETON(item);
-    return (parsec_gpu_task_t*)item;
+    if( NULL == task )
+        return NULL;
+    (void)parsec_list_nolock_pop_front(&ready->tasks);
+    PARSEC_LIST_ITEM_SINGLETON(&task->list_item);
+    ready->nb_tasks--;
+    return task;
 }
 
 /**
  * Park the batch head @p head (with its ring of followers), whose submit function
- * returned PARSEC_HOOK_RETURN_BATCH_WAIT, until the next visit of the execution
- * stream it is parked on. The head is parked on @p stream, or on another execution
- * stream if the slot of @p stream is taken (tasks pending on an execution stream
- * can execute on any execution stream). If all slots are taken, the tasks are
- * returned to the front of the batch queue of @p stream, in order, and false is
- * returned.
+ * returned PARSEC_HOOK_RETURN_BATCH_WAIT during the visit @p visit, in its batch
+ * group until a later visit of an execution stream (see
+ * parsec_device_exec_ready_grab()). If another head of the group is parked
+ * already (@p head was retried after PARSEC_HOOK_RETURN_AGAIN in the meantime),
+ * the tasks are returned to the front of the group, in order, for the parked
+ * head to collect.
  */
-static bool
-parsec_device_stream_park_batch( parsec_device_gpu_module_t* gpu_device,
-                                 parsec_gpu_exec_stream_t* stream,
-                                 parsec_gpu_task_t* head )
+static void
+parsec_device_exec_ready_park( parsec_device_gpu_module_t* gpu_device,
+                               parsec_gpu_task_t* head,
+                               uint64_t visit )
 {
+    parsec_gpu_exec_ready_t *ready = parsec_device_exec_ready_get(gpu_device);
+    parsec_gpu_batch_group_t *group = parsec_device_batch_group_find(ready, head, true);
     parsec_gpu_task_t *tail;
 
-    if( NULL == stream->batch_waiting ) {
-        stream->batch_waiting = head;
-        return true;
-    }
-    for( int i = 2; i < gpu_device->num_exec_streams; i++ ) {
-        if( NULL == gpu_device->exec_stream[i]->batch_waiting ) {
-            gpu_device->exec_stream[i]->batch_waiting = head;
-            return true;
-        }
+    if( NULL == group->parked ) {
+        group->parked = head;
+        group->visit = visit;
+        return;
     }
     while( head->list_item.list_prev != &head->list_item ) {
         tail = (parsec_gpu_task_t*)head->list_item.list_prev;
         (void)parsec_list_item_ring_chop(&tail->list_item);
         PARSEC_LIST_ITEM_SINGLETON(&tail->list_item);
-        parsec_list_nolock_push_front(stream->fifo_batch, &tail->list_item);
+        parsec_list_nolock_push_front(&group->tasks, &tail->list_item);
+        group->nb_tasks++;
+        ready->nb_tasks++;
     }
-    parsec_list_nolock_push_front(stream->fifo_batch, &head->list_item);
-    return false;
-}
-
-/**
- * If the execution stream @p stream is idle and has no pending tasks, take over
- * a batchable task delayed on another execution stream, so that it does not wait
- * for that stream to drain. Once submitted, the task can collect the other
- * delayed tasks into its batch (see parsec_gpu_task_collect_batch()).
- */
-static void
-parsec_device_stream_take_delayed( parsec_device_gpu_module_t* gpu_device,
-                                   parsec_gpu_exec_stream_t* stream )
-{
-    parsec_gpu_exec_stream_t *other;
-    parsec_list_item_t *item;
-
-    if( !parsec_gpu_exec_delay_batch ||
-        (NULL != stream->tasks[stream->end]) ||
-        !parsec_list_nolock_is_empty(stream->fifo_pending) ||
-        !parsec_list_nolock_is_empty(stream->fifo_batch) )
-        return;
-    for( int i = 2; i < gpu_device->num_exec_streams; i++ ) {
-        other = gpu_device->exec_stream[i];
-        if( (other == stream) || !parsec_device_stream_delay_batch(other) ||
-            parsec_list_nolock_is_empty(other->fifo_batch) ||
-            parsec_device_batch_is_parked(gpu_device,
-                                          (parsec_gpu_task_t*)other->fifo_batch->ghost_element.list_next) )
-            continue;
-        item = parsec_list_nolock_pop_front(other->fifo_batch);
-        PARSEC_LIST_ITEM_SINGLETON(item);
-        parsec_list_nolock_push_back(stream->fifo_batch, item);
-        return;
-    }
+    parsec_list_nolock_push_front(&group->tasks, &head->list_item);
+    group->nb_tasks++;
+    ready->nb_tasks++;
 }
 
 /**
@@ -3066,8 +3273,7 @@ parsec_device_progress_stream( parsec_device_gpu_module_t* gpu_device,
     parsec_gpu_task_t *error_task = NULL;
     parsec_gpu_task_t *ring = NULL, *event_ring, *iter, *next;
     int rc, error_rc = PARSEC_HOOK_RETURN_DONE;
-    bool resumed = false;     /* the parked batch head was resumed during this visit */
-    bool skip_batch = false;  /* don't grab batchable tasks anymore during this visit */
+    uint64_t visit = 0;       /* execution streams: identifies this visit, see parsec_device_exec_ready_grab() */
 
     /* We prioritize internal tasks by pushing them to the front of the queue.
      * Kernels will be handled in the order in which they arrive. */
@@ -3075,6 +3281,9 @@ parsec_device_progress_stream( parsec_device_gpu_module_t* gpu_device,
         parsec_gpu_stream_push_pending(gpu_device, stream, task);
     }
     *out_task = NULL;
+    if( !batch ) {
+        visit = parsec_device_exec_ready_visit(gpu_device);
+    }
 
     rc = parsec_device_stream_pop_completed(gpu_device, stream, &ring);
     if( rc < 0 ) {
@@ -3129,15 +3338,8 @@ parsec_device_progress_stream( parsec_device_gpu_module_t* gpu_device,
         if( NULL == ring ) {
             if( batch ) {
                 ring = parsec_device_stream_grab_ring(gpu_device, stream, batch);
-            } else if( !resumed && (NULL != stream->batch_waiting) &&
-                       !parsec_device_stream_delay_batch(stream) ) {
-                /* Give the parked batch head a chance to collect the tasks that
-                 * arrived since it was parked, once per visit of the stream. */
-                ring = stream->batch_waiting;
-                stream->batch_waiting = NULL;
-                resumed = true;
             } else {
-                ring = parsec_device_exec_stream_grab(gpu_device, stream, skip_batch);
+                ring = parsec_device_exec_ready_grab(gpu_device, stream, visit);
             }
         }
         if( NULL == ring ) {  /* No tasks, we're done */
@@ -3180,12 +3382,10 @@ parsec_device_progress_stream( parsec_device_gpu_module_t* gpu_device,
                  * of this task as much as possible, but without loosing track of it. */
                 parsec_gpu_task_ring_append(&next_ring, iter);
             } else if( PARSEC_HOOK_RETURN_BATCH_WAIT == rc ) {
-                /* The batch head wants to wait for more tasks: park it with its followers.
-                 * If it could not be parked, it went back to the batch queue: don't grab
-                 * batchable tasks anymore during this visit, or we would loop on it. */
+                /* The batch head wants to wait for more tasks: park it with its followers
+                 * in its batch group. It is not resumed again during this visit. */
                 assert(!batch);
-                if( !parsec_device_stream_park_batch(gpu_device, stream, iter) )
-                    skip_batch = true;
+                parsec_device_exec_ready_park(gpu_device, iter, visit);
             } else {
                 /* Withdrawn from the device, or something else is going on with this task:
                  * return it to the upper level for final decision on its fate. */
@@ -4204,7 +4404,7 @@ parsec_gpu_dthread_main( void *arg )
                 /* Out of memory: evict once the next execution stream runs dry (it reads the
                  * manager's stream state without synchronization, as a hint only) */
                 if( (0 == active_w2r_tasks[dev_idx]) &&
-                    !parsec_device_stream_has_tasks(gpu_device->exec_stream[2 + rr]) ) {
+                    !parsec_device_stream_has_tasks(gpu_device, gpu_device->exec_stream[2 + rr]) ) {
                     gpu_task = parsec_gpu_create_w2r_task(gpu_device, dt->es);
                     if( NULL != gpu_task ) {
                         active_w2r_tasks[dev_idx]++;
@@ -4332,7 +4532,6 @@ parsec_device_kernel_scheduler_split( parsec_device_gpu_module_t *gpu_device,
 
         for( int i = 0; i < nexec; i++ ) {
             parsec_gpu_exec_stream_t *stream = gpu_device->exec_stream[2 + i];
-            parsec_device_stream_take_delayed(gpu_device, stream);
             rc = parsec_device_progress_stream( gpu_device, stream, parsec_device_kernel_exec,
                                                 NULL, &progress_task, false );
             if( rc < 0 ) {
@@ -4548,7 +4747,7 @@ parsec_device_kernel_scheduler( parsec_device_module_t *module,
          * while the next execution stream still has work, and start pushing data out
          * as soon as it runs dry. */
         if ((active_w2r_tasks[gpu_device->super.device_index] == 0) &&
-            !parsec_device_stream_has_tasks(gpu_device->exec_stream[2 + (exec_stream + 1) % (gpu_device->num_exec_streams - 2)])) {
+            !parsec_device_stream_has_tasks(gpu_device, gpu_device->exec_stream[2 + (exec_stream + 1) % (gpu_device->num_exec_streams - 2)])) {
             gpu_task = parsec_gpu_create_w2r_task(gpu_device, es);
             if( NULL != gpu_task ) {
                 active_w2r_tasks[gpu_device->super.device_index]++;
@@ -4564,7 +4763,6 @@ parsec_device_kernel_scheduler( parsec_device_module_t *module,
         PARSEC_DEBUG_VERBOSE(10, parsec_gpu_output_stream,  "GPU[%d:%s]:\tExecute %s", gpu_device->super.device_index, gpu_device->super.name,
                              parsec_task_snprintf(tmp, MAX_TASK_STRLEN, gpu_task->ec));
     }
-    parsec_device_stream_take_delayed(gpu_device, gpu_device->exec_stream[2+exec_stream]);
     rc = parsec_device_progress_stream( gpu_device,
                                         gpu_device->exec_stream[2+exec_stream],
                                         parsec_device_kernel_exec,

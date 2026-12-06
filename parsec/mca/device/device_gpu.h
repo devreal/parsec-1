@@ -331,6 +331,10 @@ struct parsec_device_gpu_module_s {
                                                      *   thread manages it), grown in chunks, see
                                                      *   PARSEC_DEVICE_DATA_COPY_ALLOCATOR */
     parsec_gpu_exec_stream_t **exec_stream;
+    struct parsec_gpu_exec_ready_s *exec_ready; /**< kernels that completed the stage-in and wait for an
+                                                 *   execution stream, grouped by batch group (see
+                                                 *   device_gpu.c). Created on first use, accessed by
+                                                 *   the thread managing the device only. */
     size_t                     mem_block_size;
     int64_t                    mem_nb_blocks;
 #if defined(PARSEC_PROF_TRACE)
@@ -346,11 +350,9 @@ struct parsec_gpu_exec_stream_s {
     int32_t                           executed;    /* number of executed tasks */
     int32_t                           start;  /* circular buffer management start and end positions */
     int32_t                           end;
-    parsec_list_t                    *fifo_pending;
-    parsec_list_t                    *fifo_batch;  /* batchable tasks pending on execution streams */
-    struct parsec_gpu_task_s         *batch_waiting; /* batch head (with its ring of followers) parked
-                                                      * by PARSEC_HOOK_RETURN_BATCH_WAIT, execution
-                                                      * streams only */
+    parsec_list_t                    *fifo_pending; /* tasks pending on the stage-in and stage-out
+                                                      * streams. Kernels waiting for an execution
+                                                      * stream are kept device-wide, see exec_ready. */
     parsec_gpu_workspace_t           *workspace;
     parsec_info_object_array_t        infos; /**< Per-stream info objects are stored here */
 
@@ -379,9 +381,13 @@ PARSEC_DECLSPEC extern int32_t parsec_gpu_d2h_max_discarded;
  * execution streams, which share the same copy engine. */
 PARSEC_DECLSPEC extern int32_t parsec_gpu_d2h_max_events;
 PARSEC_DECLSPEC extern int32_t parsec_gpu_d2h_max_batch;
-/* Delay the submission of batchable tasks on an execution stream until the work
- * in flight on that stream completed, so they can be batched with later tasks. */
+/* Delay the submission of batchable tasks until an execution stream has no work
+ * in flight, so they can be batched with the tasks arriving in the meantime. */
 PARSEC_DECLSPEC extern int32_t parsec_gpu_exec_delay_batch;
+
+/* Release the table of kernels waiting for an execution stream (see exec_ready).
+ * Called by the device modules when the device is released. */
+void parsec_device_exec_ready_fini(parsec_device_gpu_module_t *gpu_device);
 
 /**
  * Debugging functions.
@@ -409,12 +415,12 @@ parsec_gpu_task_t* parsec_gpu_create_w2r_task(parsec_device_gpu_module_t *gpu_de
 int parsec_gpu_complete_w2r_task(parsec_device_gpu_module_t *gpu_device, parsec_gpu_task_t *w2r_task, parsec_execution_stream_t *es);
 
 /**
- * Iterate over the pending tasks of the device's execution streams and append
- * accepted tasks to batch_head. The pending queue of gpu_stream is scanned
- * first, followed by the pending queues of the other execution streams of the
- * device (only if gpu_stream is itself an execution stream), so that batches
- * are not limited to the tasks assigned to gpu_stream. Stolen tasks execute on
- * gpu_stream as part of batch_head's ring.
+ * Iterate over the tasks of batch_head's batch group waiting for an execution
+ * stream, in arrival order, and append accepted tasks to batch_head. Kernels
+ * that completed the stage-in are not bound to an execution stream: the device
+ * keeps them per batch group until it hands a head to the submit function, and
+ * the tasks collected execute on gpu_stream as part of batch_head's ring. If
+ * gpu_stream is not an execution stream, its pending queue is scanned instead.
  * The callback receives each pending candidate, the task passed to
  * the submit function, and user data. The callback should return 0 to append
  * the candidate to batch_head's ring, a positive value to leave it pending, or
@@ -438,11 +444,12 @@ int parsec_gpu_complete_w2r_task(parsec_device_gpu_module_t *gpu_device, parsec_
  * Waiting for more tasks:
  * The submit function of a batch head may return PARSEC_HOOK_RETURN_BATCH_WAIT
  * to ask the device to wait for more tasks before executing the batch. The
- * head is parked on its execution stream together with the followers it
- * already collected, the thread managing the device moves on to ingest and
- * stage in new tasks, and the submit function is called again for the parked
- * head on a later visit of the stream, with its ring of followers intact, so
- * that it can collect the new tasks. The submit function:
+ * head is parked in its batch group together with the followers it already
+ * collected, the thread managing the device moves on to ingest and stage in
+ * new tasks, and the submit function is called again for the parked head on a
+ * later visit of an execution stream (at most once per visit), with its ring
+ * of followers intact, so that it can collect the new tasks. The submit
+ * function:
  *   - must return PARSEC_HOOK_RETURN_BATCH_WAIT before queuing any work on
  *     gpu_stream;
  *   - can detect that it is called for a parked head with
@@ -450,15 +457,15 @@ int parsec_gpu_complete_w2r_task(parsec_device_gpu_module_t *gpu_device, parsec_
  *     the batch collected so far with parsec_gpu_task_batch_size() (callbacks
  *     counting accepted tasks need to account for it), and the time waited
  *     with parsec_gpu_task_batch_wait_elapsed().
- * Each execution stream holds at most one parked head. While a head is parked,
+ * Each batch group holds at most one parked head. While a head is parked,
  * pending tasks of the same batch group are left for it to collect instead of
  * starting a competing batch.
  *
  * Batch groups:
  * The device moves the tasks of a batch group together through its stages
- * (pending queue, stage in, stage out), so that they arrive together on the
- * execution streams, and lets a single head at a time wait for the tasks of a
- * group. By default, the tasks sharing the hook of their selected incarnation
+ * (pending queue, stage in, wait for an execution stream, stage out), so that
+ * they reach the execution stage together, and lets a single head at a time
+ * wait for the tasks of a group. By default, the tasks sharing the hook of their selected incarnation
  * form a group. A DSL can group tasks differently, e.g. tasks of different task
  * classes running compatible kernels, by setting gpu_task->batch_key to a
  * pointer shared by all tasks of the group (and only by them) before handing
