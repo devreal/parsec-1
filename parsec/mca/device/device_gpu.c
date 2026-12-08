@@ -24,7 +24,6 @@
 #include <sys/prctl.h>
 #endif
 
-#define PARSEC_DEVICE_DATA_COPY_ATOMIC_SENTINEL 1024
 #define PARSEC_DEVICE_CLEAR_EVERY 128
 /* number of device data copies allocated at once when the device's data copy mempool is empty */
 #define PARSEC_DEVICE_DATA_COPY_CHUNK 128
@@ -918,7 +917,12 @@ static int parsec_device_memory_release_discarded(parsec_device_gpu_module_t* gp
         parsec_data_t* original = gpu_copy->original;
         if (NULL != original) {
             parsec_data_copy_t *cpu_copy = original->device_copies[0];
-            if (NULL != cpu_copy && (cpu_copy->flags & PARSEC_DATA_FLAG_DISCARDED) && cpu_copy->readers == 0) {
+            /* The device copy's own readers matter too: a copy that is the source of an
+             * in-flight D2D transfer has a reader until the transfer-complete command
+             * reaches this device, and that command still dereferences the copy. Readers
+             * are taken without a lock, so claim the copy with the sentinel, as eviction does. */
+            if (NULL != cpu_copy && (cpu_copy->flags & PARSEC_DATA_FLAG_DISCARDED) && cpu_copy->readers == 0
+                && parsec_atomic_cas_int32(&gpu_copy->readers, 0, -PARSEC_DEVICE_DATA_COPY_ATOMIC_SENTINEL)) {
                 count++;
                 PARSEC_DEBUG_VERBOSE(30, parsec_gpu_output_stream,
                                     "Releasing discarded GPU copy %p from data %p", gpu_copy, original);
@@ -3823,7 +3827,6 @@ parsec_device_kernel_pop_task( parsec_device_gpu_module_t   *gpu_device,
 
     size_t pending_bytes = 0;
     int nb_pushout = 0;
-
     for( i = 0; i < this_task->task_class->nb_flows; i++ ) {
         /* We need to manage all data that has been used as input, even if they were read only */
 
@@ -4160,7 +4163,20 @@ parsec_device_kernel_epilog( parsec_device_gpu_module_t *gpu_device,
 
         assert( 0 <= gpu_copy->readers );
 
-        if (cpu_copy->flags & PARSEC_DATA_FLAG_DISCARDED) {
+        if ((cpu_copy->flags & PARSEC_DATA_FLAG_DISCARDED) &&
+            !parsec_atomic_cas_int32(&gpu_copy->readers, 0, -PARSEC_DEVICE_DATA_COPY_ATOMIC_SENTINEL)) {
+            /* Another device already reads this copy as the source of a D2D transfer (it took a
+             * reader without a lock, see the source selection in the stage-in): the copy must
+             * outlive the transfer-complete command that will be sent here. Keep it listed;
+             * parsec_device_memory_release_discarded() releases it once the readers are gone. */
+            PARSEC_DEBUG_VERBOSE(20, parsec_gpu_output_stream,
+                                 "GPU[%d:%s] Discarded GPU copy %p still has %d readers, deferring its release",
+                                 gpu_device->super.device_index, gpu_device->super.name, gpu_copy, gpu_copy->readers);
+            parsec_list_item_ring_chop((parsec_list_item_t*)gpu_copy);
+            PARSEC_LIST_ITEM_SINGLETON(gpu_copy);
+            parsec_list_nolock_push_back(&gpu_device->gpu_mem_lru, (parsec_list_item_t*)gpu_copy);
+        } else if (cpu_copy->flags & PARSEC_DATA_FLAG_DISCARDED) {
+            /* readers now hold the sentinel: a D2D source selection backs off this copy */
             PARSEC_DEBUG_VERBOSE(20, parsec_gpu_output_stream,
                                  "GPU[%d:%s] Release discarded GPU copy %p (device_ptr %p) [ref_count %d: must be 1], attached to %p",
                                  gpu_device->super.device_index, gpu_device->super.name,

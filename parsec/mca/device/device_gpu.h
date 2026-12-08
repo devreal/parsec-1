@@ -529,6 +529,11 @@ char *parsec_device_describe_gpu_task( char *tmp, size_t len, parsec_gpu_task_t 
 #define PARSEC_GPU_TASK_TYPE_WARMUP       0x4000
 #define PARSEC_GPU_TASK_TYPE_D2D_COMPLETE 0x8000
 
+/* Subtracted from a device copy's readers by the device that owns it to claim the copy (evict,
+ * repurpose or release it): a D2D source selection that then takes a reader sees a negative
+ * count and backs off. */
+#define PARSEC_DEVICE_DATA_COPY_ATOMIC_SENTINEL 1024
+
 #if defined(PARSEC_PROF_TRACE)
 #define PARSEC_PROFILE_GPU_TRACK_DATA_IN  0x0001
 #define PARSEC_PROFILE_GPU_TRACK_DATA_OUT 0x0002

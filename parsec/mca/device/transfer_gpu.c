@@ -276,8 +276,14 @@ parsec_gpu_create_w2r_task(parsec_device_gpu_module_t *gpu_device,
          * manager, other threads do not change it) */
         item = (parsec_list_item_t*)item->list_next;  /* conversion needed for volatile */
         if (cpu_copy->flags & PARSEC_DATA_FLAG_DISCARDED) {
-            /* discarded data has no other users: release it without taking its lock
-             * (parsec_device_release_gpu_copy locks it to free the memory) */
+            /* discarded data has no other tasks using it, but another device may still read
+             * this copy as the source of a D2D transfer (it takes a reader without a lock, and
+             * the transfer-complete command it sends here dereferences the copy). Claim the
+             * copy with the sentinel, as eviction does, and leave it to a later scan if that
+             * fails. Otherwise release it without taking its lock
+             * (parsec_device_release_gpu_copy locks it to free the memory). */
+            if( !parsec_atomic_cas_int32(&gpu_copy->readers, 0, -PARSEC_DEVICE_DATA_COPY_ATOMIC_SENTINEL) )
+                continue;
             parsec_list_item_ring_chop((parsec_list_item_t*)gpu_copy);
             PARSEC_LIST_ITEM_SINGLETON(gpu_copy);
             PARSEC_DEBUG_VERBOSE(10, parsec_gpu_output_stream,
