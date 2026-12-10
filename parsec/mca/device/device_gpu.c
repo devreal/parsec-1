@@ -56,6 +56,10 @@ int32_t parsec_gpu_exec_delay_batch = 1;
  * written back and the device stalled with a full pool. Only the manager (holding the device
  * mutex) touches it. */
 static int active_w2r_tasks[256] = {0};
+/* Debugging: how often a stage-in asked to be retried (PARSEC_HOOK_RETURN_AGAIN), per device and
+ * reason: [0] a write flow whose copy here is under transfer, [1] a potential GPU source that is
+ * not ready while the host copy is not ready either. Reported by parsec_device_gpu_summary(). */
+static uint64_t stage_in_again[256][2] = {{0}};
 
 /*
  * Split device manager (experimental, PARSEC_GPU_DATA_THREAD=1).
@@ -1242,6 +1246,7 @@ parsec_device_data_reserve_space( parsec_device_gpu_module_t* gpu_device,
 #if !defined(PARSEC_GPU_ALLOC_PER_TILE)
                     parsec_device_data_prealloc_release(gpu_device, prealloc, this_task->task_class->nb_flows);
 #endif
+                    stage_in_again[gpu_device->super.device_index][0]++;
                     return PARSEC_HOOK_RETURN_AGAIN;
                 }
 
@@ -2003,6 +2008,7 @@ parsec_device_data_stage_in( parsec_device_gpu_module_t* gpu_device,
                 parsec_atomic_fetch_sub_int32(&gpu_elem->readers, 1);
                 gpu_device->super.required_data_in -= original->nb_elts;
                 parsec_atomic_unlock( &original->lock );
+                stage_in_again[gpu_device->super.device_index][1]++;
                 return PARSEC_HOOK_RETURN_AGAIN;
             }
 
@@ -2403,6 +2409,111 @@ parsec_device_dump_exec_ready(parsec_device_gpu_module_t* gpu_device)
                                  parsec_task_snprintf(task_str, 128, group->parked->ec));
         }
     }
+}
+
+size_t parsec_device_gpu_summary(parsec_device_gpu_module_t* gpu_device, char* buf, size_t len)
+{
+    size_t pos = 0;
+    char task_str[128];
+#define SUMMARY_APPEND(...) do {                                         \
+        if( pos < len ) {                                                \
+            int n_ = snprintf(buf + pos, len - pos, __VA_ARGS__);        \
+            if( n_ > 0 ) pos += (size_t)n_;                              \
+            if( pos > len ) pos = len;                                   \
+        }                                                                \
+    } while(0)
+
+#define SUMMARY_FLOWS(T_) do {                                                                 \
+        parsec_gpu_task_t *ft_ = (T_);                                                         \
+        if( PARSEC_GPU_TASK_TYPE_KERNEL != ft_->task_type || NULL == ft_->ec ) break;          \
+        SUMMARY_APPEND("      status %d staged_in 0x%x\n", ft_->last_status, ft_->staged_in);  \
+        for( int f_ = 0; f_ < ft_->ec->task_class->nb_flows && f_ < MAX_PARAM_COUNT; f_++ ) { \
+            parsec_data_copy_t *in_ = ft_->ec->data[f_].data_in;                               \
+            if( NULL == in_ ) continue;                                                        \
+            parsec_data_t *o_ = in_->original;                                                 \
+            SUMMARY_APPEND("      flow %d flags 0x%x in %p dev %d v%u out %p; data %p owner %d:", \
+                           f_, (NULL != ft_->flow[f_]) ? (unsigned)ft_->flow[f_]->flow_flags : 0u, \
+                           (void*)in_, in_->device_index, in_->version,                       \
+                           (void*)ft_->ec->data[f_].data_out, (void*)o_,                      \
+                           (NULL != o_) ? o_->owner_device : -2);                             \
+            for( uint32_t d_ = 0; NULL != o_ && d_ < parsec_nb_devices; d_++ ) {               \
+                parsec_data_copy_t *c_ = o_->device_copies[d_];                                \
+                if( NULL == c_ ) continue;                                                     \
+                SUMMARY_APPEND(" [%u %p coh %d v%u xfer %d rd %d priv %s fl 0x%x]", d_, (void*)c_, \
+                               (int)c_->coherency_state, c_->version,                         \
+                               (int)c_->data_transfer_status, c_->readers,                    \
+                               (NULL != c_->device_private) ? "y" : "n", (unsigned)c_->flags); \
+            }                                                                                  \
+            SUMMARY_APPEND("\n");                                                              \
+        }                                                                                      \
+    } while(0)
+    size_t n_lru = 0, n_owned = 0;
+    PARSEC_LIST_NOLOCK_ITERATOR(&gpu_device->gpu_mem_lru, item, { (void)item; n_lru++; });
+    PARSEC_LIST_NOLOCK_ITERATOR(&gpu_device->gpu_mem_owned_lru, item, { (void)item; n_owned++; });
+    SUMMARY_APPEND("device %d %s: mutex %d epoch %llu executed %llu evictions %llu discarded %lld w2r %d"
+                   " pending_lifo %s pending_heap %zu lru %zu owned_lru %zu\n",
+                   gpu_device->super.device_index, gpu_device->super.name, gpu_device->mutex,
+                   (unsigned long long)gpu_device->data_avail_epoch,
+                   (unsigned long long)gpu_device->super.executed_tasks,
+                   (unsigned long long)gpu_device->super.nb_evictions,
+                   (long long)gpu_device->super.nb_discarded,
+                   active_w2r_tasks[gpu_device->super.device_index],
+                   parsec_lifo_is_empty(&gpu_device->pending) ? "empty" : "NONEMPTY",
+                   gpu_device->pending_heap.size, n_lru, n_owned);
+    SUMMARY_APPEND("  stage-in retries: write flow under transfer %llu, no ready source %llu\n",
+                   (unsigned long long)stage_in_again[gpu_device->super.device_index][0],
+                   (unsigned long long)stage_in_again[gpu_device->super.device_index][1]);
+    parsec_gpu_exec_ready_t *ready = gpu_device->exec_ready;
+    if( NULL != ready ) {
+        size_t n_nonbatch = 0;
+        PARSEC_LIST_NOLOCK_ITERATOR(&ready->tasks, item, { (void)item; n_nonbatch++; });
+        SUMMARY_APPEND("  exec_ready: %d tasks (%zu not batchable), visit %llu\n", ready->nb_tasks, n_nonbatch,
+                       (unsigned long long)ready->visit);
+        for( parsec_gpu_batch_group_t *group = ready->groups; NULL != group; group = group->next ) {
+            SUMMARY_APPEND("  group %p/%d: %d tasks waiting, visit %llu", (void*)group->batch_key, group->chore,
+                           group->nb_tasks, (unsigned long long)group->visit);
+            if( NULL != group->parked ) {
+                SUMMARY_APPEND(", parked batch of %d headed by %s (status %d)", parsec_gpu_task_batch_size(group->parked),
+                               parsec_task_snprintf(task_str, sizeof(task_str), group->parked->ec),
+                               group->parked->last_status);
+            }
+            SUMMARY_APPEND("\n");
+        }
+    }
+    for( int i = 0; i < gpu_device->num_exec_streams; i++ ) {
+        parsec_gpu_exec_stream_t *stream = gpu_device->exec_stream[i];
+        int inflight = 0;
+        size_t n_fifo = 0;
+        for( int e = 0; e < stream->max_events; e++ ) if( NULL != stream->tasks[e] ) inflight++;
+        if( NULL != stream->fifo_pending ) {
+            PARSEC_LIST_NOLOCK_ITERATOR(stream->fifo_pending, item, { (void)item; n_fifo++; });
+        }
+        SUMMARY_APPEND("  stream %s: start %d end %d executed %d in flight %d fifo_pending %zu\n",
+                       stream->name, stream->start, stream->end, stream->executed, inflight, n_fifo);
+        int shown = 0;
+        for( int e = 0; e < stream->max_events && shown < 4; e++ ) {
+            parsec_gpu_task_t *t = stream->tasks[e];
+            if( NULL == t ) continue;
+            shown++;
+            SUMMARY_APPEND("    [%d] type %d batch %d %s\n", e, t->task_type, parsec_gpu_task_batch_size(t),
+                           (NULL != t->ec) ? parsec_task_snprintf(task_str, sizeof(task_str), t->ec) : "-");
+            if( 0 == i ) SUMMARY_FLOWS(t);
+        }
+        if( NULL != stream->fifo_pending ) {
+            shown = 0;
+            PARSEC_LIST_NOLOCK_ITERATOR(stream->fifo_pending, item, {
+                parsec_gpu_task_t *t = (parsec_gpu_task_t*)item;
+                if( shown++ < 4 ) {
+                    SUMMARY_APPEND("    pending: type %d status %d %s\n", t->task_type, t->last_status,
+                                   (NULL != t->ec) ? parsec_task_snprintf(task_str, sizeof(task_str), t->ec) : "-");
+                    if( shown <= 2 ) SUMMARY_FLOWS(t);
+                }
+            });
+        }
+    }
+#undef SUMMARY_FLOWS
+#undef SUMMARY_APPEND
+    return pos;
 }
 
 /* Append the tasks of fifo_pending accepted by callback to batch_head, and

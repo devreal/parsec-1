@@ -394,6 +394,15 @@ void parsec_device_exec_ready_fini(parsec_device_gpu_module_t *gpu_device);
  */
 void parsec_device_dump_exec_stream(parsec_gpu_exec_stream_t* exec_stream);
 void parsec_device_dump_gpu_state(parsec_device_gpu_module_t* gpu_device);
+/**
+ * A compact summary of the state of @p gpu_device into @p buf (at most @p len bytes,
+ * NUL-terminated): the manager mutex, counters, the pending queues, the kernels waiting
+ * for an execution stream (and the parked batch heads), the tasks in flight on each
+ * stream, and the length of the LRU lists. Reads the state without synchronization:
+ * for debugging a device that does not make progress (e.g., from a watchdog).
+ * Returns the number of bytes written.
+ */
+PARSEC_DECLSPEC size_t parsec_device_gpu_summary(parsec_device_gpu_module_t* gpu_device, char* buf, size_t len);
 
 /****************************************************
  ** GPU-DATA Specific Starts Here **
