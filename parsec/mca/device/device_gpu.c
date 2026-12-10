@@ -60,6 +60,8 @@ static int active_w2r_tasks[256] = {0};
  * reason: [0] a write flow whose copy here is under transfer, [1] a potential GPU source that is
  * not ready while the host copy is not ready either. Reported by parsec_device_gpu_summary(). */
 static uint64_t stage_in_again[256][2] = {{0}};
+/* Debugging: copies handed back to their device by parsec_device_gpu_release_reader(), per device */
+static uint64_t readers_handed_back[256] = {0};
 
 /*
  * Split device manager (experimental, PARSEC_GPU_DATA_THREAD=1).
@@ -992,6 +994,8 @@ static void parsec_device_memory_release_list(parsec_device_gpu_module_t* gpu_de
     parsec_atomic_fetch_sub_int64(&gpu_device->super.nb_discarded, num_discarded);
 }
 
+static inline void parsec_device_drain_mem_inbox( parsec_device_gpu_module_t* gpu_device );
+
 /**
  * This function only flushes the data copies pending in LRU, and checks
  * (in debug mode) that the entire allocated memory is free to use */
@@ -1007,6 +1011,8 @@ parsec_device_flush_lru( parsec_device_module_t *device )
     PARSEC_LIST_ITERATOR(&gpu_device->gpu_mem_lru, it, { (void)it; lru_len++; });
     PARSEC_LIST_ITERATOR(&gpu_device->gpu_mem_owned_lru, it, { (void)it; owned_len++; });
 #endif
+    /* copies handed back since the manager last drained the inbox */
+    parsec_device_drain_mem_inbox(gpu_device);
     parsec_device_memory_release_list(gpu_device, &gpu_device->gpu_mem_lru);
 #if !defined(NDEBUG)
     int64_t discarded_mid = gpu_device->super.nb_discarded;
@@ -2460,9 +2466,10 @@ size_t parsec_device_gpu_summary(parsec_device_gpu_module_t* gpu_device, char* b
                    active_w2r_tasks[gpu_device->super.device_index],
                    parsec_lifo_is_empty(&gpu_device->pending) ? "empty" : "NONEMPTY",
                    gpu_device->pending_heap.size, n_lru, n_owned);
-    SUMMARY_APPEND("  stage-in retries: write flow under transfer %llu, no ready source %llu\n",
+    SUMMARY_APPEND("  stage-in retries: write flow under transfer %llu, no ready source %llu; copies handed back by a reader release %llu\n",
                    (unsigned long long)stage_in_again[gpu_device->super.device_index][0],
-                   (unsigned long long)stage_in_again[gpu_device->super.device_index][1]);
+                   (unsigned long long)stage_in_again[gpu_device->super.device_index][1],
+                   (unsigned long long)readers_handed_back[gpu_device->super.device_index]);
     parsec_gpu_exec_ready_t *ready = gpu_device->exec_ready;
     if( NULL != ready ) {
         size_t n_nonbatch = 0;
@@ -2690,6 +2697,104 @@ parsec_device_send_transfercomplete_cmd_to_device(parsec_data_copy_t *copy,
     parsec_lifo_push( &(((parsec_device_gpu_module_t*)dst_dev)->pending), (parsec_list_item_t*)gpu_task );
 }
 
+/**
+ * Release a reader of @p source, a copy on @p src_device used as the source of a transfer
+ * (a D2D transfer to @p gpu_device, or a send to another process). Only the manager of
+ * @p src_device may put the copy back into its lists: if nobody manages that device, take its
+ * door and release the reader here (handing the copy back through the inbox if it was the last
+ * reader and the copy is in no list); otherwise send its manager a command to do it.
+ */
+static void
+parsec_device_release_source_reader(parsec_device_gpu_module_t *gpu_device,
+                                    parsec_device_gpu_module_t *src_device,
+                                    parsec_data_copy_t *source)
+{
+    int om;
+    while(1) {
+        /* There are two ways out:
+         *   either we exit with om = 0, and then nobody was managing src_device,
+         *   and nobody can start managing src_device until we make it change from -1 to 0
+         *   (but anybody who has work to do will wait until that happens), or
+         *   we exit with om > 0, then there is a manager for that thread, and we have
+         *   increased mutex to warn the manager that there is another task for it to do.
+         */
+        om = src_device->mutex;
+        if(om == 0) {
+            /* Nobody at the door, let's try to lock the door */
+            if( parsec_atomic_cas_int32(&src_device->mutex, 0, -1) )
+                break;
+            continue;
+        }
+        if(om < 0 ) {
+            /* Damn, another thread is also trying to do an atomic operation on src_device,
+             * we give it some time and try again */
+            struct timespec delay;
+            delay.tv_nsec = 100;
+            delay.tv_sec = 0;
+            nanosleep(&delay, NULL);
+            continue;
+        }
+        /* There is a manager, let's try to reserve another task to do.
+         * If that fails, the manager may have leaved, try a gain. */
+        if( parsec_atomic_cas_int32(&src_device->mutex, om, om+1) )
+            break;
+    }
+    if( 0 == om ) {
+        int rc;
+        /* Nobody is at the door to handle that event on the source of that data...
+         * we do the command directly */
+        parsec_atomic_lock( &source->original->lock );
+        int readers = parsec_atomic_fetch_sub_int32(&source->readers, 1) - 1;
+        PARSEC_DEBUG_VERBOSE(20, parsec_gpu_output_stream,
+                             "GPU[%d:%s]:\tExecuting D2D transfer complete for copy %p [ref_count %d] for "
+                             "device %s -- readers now %d",
+                             gpu_device->super.device_index, gpu_device->super.name, source,
+                             source->super.super.obj_reference_count, src_device->super.name,
+                             readers);
+        assert(readers >= 0);
+        /* Only a copy that is in no list needs to be handed back to its device: a copy
+         * still in one of the LRUs is tracked already, and a copy pushed into the inbox
+         * by an earlier D2D completion (its device has not drained the inbox yet) must
+         * not be unlinked, as the inbox is a LIFO and not a doubly-linked list. */
+        if(0 == readers && 0 != (source->flags & PARSEC_DATA_FLAG_PARSEC_OWNED) &&
+           ((parsec_list_item_t*)source)->list_next == (parsec_list_item_t*)source) {
+            PARSEC_DEBUG_VERBOSE(20, parsec_gpu_output_stream,
+                                 "GPU[%d:%s]:\tMake read-only copy %p [ref_count %d] available",
+                                 gpu_device->super.device_index, gpu_device->super.name, source,
+                                 source->super.super.obj_reference_count);
+            parsec_lifo_push(&src_device->gpu_mem_inbox, (parsec_list_item_t*)source);
+            src_device->data_avail_epoch++;
+            readers_handed_back[src_device->super.device_index]++;
+        }
+        parsec_atomic_unlock( &source->original->lock );
+        /* Notify any waiting thread that we're done messing with that device structure */
+        rc = parsec_atomic_cas_int32(&src_device->mutex, -1, 0); (void)rc;
+        assert(rc);
+    } else {
+        PARSEC_DEBUG_VERBOSE(20, parsec_gpu_output_stream,
+                             "GPU[%d:%s]:\tSending D2D transfer complete command to %s for copy %p "
+                             "[ref_count %d] -- readers is still %d",
+                             gpu_device->super.device_index, gpu_device->super.name, src_device->super.name, source,
+                             source->super.super.obj_reference_count, source->readers);
+        parsec_device_send_transfercomplete_cmd_to_device(source,
+                                                          (parsec_device_module_t*)gpu_device,
+                                                          (parsec_device_module_t*)src_device);
+    }
+}
+
+int parsec_device_gpu_release_reader(parsec_data_copy_t* copy)
+{
+    parsec_device_module_t *device = parsec_mca_device_get(copy->device_index);
+
+    if( NULL == copy->original || NULL == device || !PARSEC_DEV_IS_GPU(device->type) ) {
+        return parsec_atomic_fetch_sub_int32(&copy->readers, 1) - 1;
+    }
+    /* as for the source of a D2D transfer, from outside of any device manager */
+    parsec_device_release_source_reader((parsec_device_gpu_module_t*)device,
+                                        (parsec_device_gpu_module_t*)device, copy);
+    return copy->readers;
+}
+
 static int
 parsec_device_callback_complete_push(parsec_device_gpu_module_t   *gpu_device,
                                      parsec_gpu_task_t           **gpu_task,
@@ -2793,76 +2898,7 @@ parsec_device_callback_complete_push(parsec_device_gpu_module_t   *gpu_device,
             }
 #endif
             if( PARSEC_DEV_IS_GPU(src_device->super.type) ) {
-                int om;
-                while(1) {
-                    /* There are two ways out:
-                     *   either we exit with om = 0, and then nobody was managing src_device,
-                     *   and nobody can start managing src_device until we make it change from -1 to 0
-                     *   (but anybody who has work to do will wait until that happens), or
-                     *   we exit with om > 0, then there is a manager for that thread, and we have
-                     *   increased mutex to warn the manager that there is another task for it to do.
-                     */
-                    om = src_device->mutex;
-                    if(om == 0) {
-                        /* Nobody at the door, let's try to lock the door */
-                        if( parsec_atomic_cas_int32(&src_device->mutex, 0, -1) )
-                            break;
-                        continue;
-                    }
-                    if(om < 0 ) {
-                        /* Damn, another thread is also trying to do an atomic operation on src_device,
-                         * we give it some time and try again */
-                        struct timespec delay;
-                        delay.tv_nsec = 100;
-                        delay.tv_sec = 0;
-                        nanosleep(&delay, NULL);
-                        continue;
-                    }
-                    /* There is a manager, let's try to reserve another task to do.
-                     * If that fails, the manager may have leaved, try a gain. */
-                    if( parsec_atomic_cas_int32(&src_device->mutex, om, om+1) )
-                        break;
-                }
-                if( 0 == om ) {
-                    int rc;
-                    /* Nobody is at the door to handle that event on the source of that data...
-                     * we do the command directly */
-                    parsec_atomic_lock( &source->original->lock );
-                    int readers = parsec_atomic_fetch_sub_int32(&source->readers, 1) - 1;
-                    PARSEC_DEBUG_VERBOSE(20, parsec_gpu_output_stream,
-                                         "GPU[%d:%s]:\tExecuting D2D transfer complete for copy %p [ref_count %d] for "
-                                         "device %s -- readers now %d",
-                                         gpu_device->super.device_index, gpu_device->super.name, source,
-                                         source->super.super.obj_reference_count, src_device->super.name,
-                                         readers);
-                    assert(readers >= 0);
-                    /* Only a copy that is in no list needs to be handed back to its device: a copy
-                     * still in one of the LRUs is tracked already, and a copy pushed into the inbox
-                     * by an earlier D2D completion (its device has not drained the inbox yet) must
-                     * not be unlinked, as the inbox is a LIFO and not a doubly-linked list. */
-                    if(0 == readers && 0 != (source->flags & PARSEC_DATA_FLAG_PARSEC_OWNED) &&
-                       ((parsec_list_item_t*)source)->list_next == (parsec_list_item_t*)source) {
-                        PARSEC_DEBUG_VERBOSE(20, parsec_gpu_output_stream,
-                                             "GPU[%d:%s]:\tMake read-only copy %p [ref_count %d] available",
-                                             gpu_device->super.device_index, gpu_device->super.name, source,
-                                             source->super.super.obj_reference_count);
-                        parsec_lifo_push(&src_device->gpu_mem_inbox, (parsec_list_item_t*)source);
-                        src_device->data_avail_epoch++;
-                    }
-                    parsec_atomic_unlock( &source->original->lock );
-                    /* Notify any waiting thread that we're done messing with that device structure */
-                    rc = parsec_atomic_cas_int32(&src_device->mutex, -1, 0); (void)rc;
-                    assert(rc);
-                } else {
-                    PARSEC_DEBUG_VERBOSE(20, parsec_gpu_output_stream,
-                                         "GPU[%d:%s]:\tSending D2D transfer complete command to %s for copy %p "
-                                         "[ref_count %d] -- readers is still %d",
-                                         gpu_device->super.device_index, gpu_device->super.name, src_device->super.name, source,
-                                         source->super.super.obj_reference_count, source->readers);
-                    parsec_device_send_transfercomplete_cmd_to_device(source,
-                                                                      (parsec_device_module_t*)gpu_device,
-                                                                      (parsec_device_module_t*)src_device);
-                }
+                parsec_device_release_source_reader(gpu_device, src_device, source);
             }
             continue;
         }

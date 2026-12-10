@@ -404,6 +404,20 @@ void parsec_device_dump_gpu_state(parsec_device_gpu_module_t* gpu_device);
  */
 PARSEC_DECLSPEC size_t parsec_device_gpu_summary(parsec_device_gpu_module_t* gpu_device, char* buf, size_t len);
 
+/**
+ * Release a reader that was taken on a device copy outside of a task, e.g. by a
+ * runtime that sends the copy to another process. A copy with readers may have
+ * been dropped from its device's LRU lists by an eviction, which expects whoever
+ * releases the last reader to hand the copy back (the task that read it, or the
+ * D2D transfer that used it as a source). This releases the reader as the
+ * completion of a D2D transfer does for its source: directly if nobody manages
+ * the copy's device (handing the PaRSEC-owned copy back through the device's
+ * inbox if it was the last reader and the copy is in no list), otherwise by a
+ * command to the device's manager. Without that the copy is never evicted nor
+ * released. Returns the number of readers left (if released directly).
+ */
+PARSEC_DECLSPEC int parsec_device_gpu_release_reader(parsec_data_copy_t* copy);
+
 /****************************************************
  ** GPU-DATA Specific Starts Here **
  ****************************************************/
