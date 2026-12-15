@@ -41,6 +41,8 @@ typedef struct zone_malloc_s {
     parsec_rbtree_t rbtree;          /* RB tree tracking chunks of free segments */
     parsec_lifo_t rbtree_free_list;
     parsec_lifo_t pending_free;      /* Segments released without holding the lock */
+    int64_t   units_in_use;          /* Units allocated and not yet merged back (under lock) */
+    int64_t   units_peak;            /* Highest units_in_use since the last zone_peak_in_use() reset */
 } zone_malloc_t;
 
 
@@ -96,6 +98,14 @@ void zone_free_batch(zone_malloc_t *gdata, void **ptrs, int count);
  * Computes how much memory is in use
  */
 size_t zone_in_use(zone_malloc_t *gdata);
+
+/**
+ * The most memory in use at any time since the last call with reset != 0 (or since the
+ * allocator was created). Memory released by zone_free() counts as in use until the next
+ * allocation merges it back, as it cannot be allocated before. With reset != 0, starts a new
+ * period at the memory in use now.
+ */
+size_t zone_peak_in_use(zone_malloc_t *gdata, int reset);
 
 /**
  * Prints information on the amount of available blocks

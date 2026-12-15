@@ -78,6 +78,8 @@ zone_malloc_t* zone_malloc_init(void* base_ptr, int _max_segment, size_t _unit_s
     gdata->unit_size    = _unit_size;
     gdata->max_segment  = _max_segment;
     gdata->next_tid     = 0;
+    gdata->units_in_use = 0;
+    gdata->units_peak   = 0;
     gdata->segments     = (segment_t *)malloc(sizeof(segment_t) * _max_segment);
     parsec_atomic_lock_init(&gdata->lock);
     parsec_rbtree_init(&gdata->rbtree, offsetof(zone_malloc_chunk_list_t, nb_units));
@@ -253,6 +255,8 @@ static int zone_malloc_locked(zone_malloc_t *gdata, const size_t *sizes, int max
         prev_units = nb_units;
         consumed  += nb_units;
     }
+    gdata->units_in_use += consumed;
+    if (gdata->units_in_use > gdata->units_peak) gdata->units_peak = gdata->units_in_use;
 
     /* fix up whatever follows the whole original chunk: its new immediate
      * predecessor is either the leftover remainder, or (if the chunk was
@@ -340,6 +344,7 @@ static void zone_free_locked(zone_malloc_t *gdata, segment_t *current_segment,
 
     assert(SEGMENT_FREEING == current_segment->status);
     current_tid = (int)(current_segment - gdata->segments);
+    gdata->units_in_use -= current_segment->nb_units;
 
     /* check if we can merge segments */
     current_segment->status = SEGMENT_MERGED;
@@ -492,6 +497,19 @@ size_t zone_in_use(zone_malloc_t *gdata)
         if( current_segment->status != SEGMENT_EMPTY ) {
             ret += gdata->unit_size * current_segment->nb_units;
         }
+    }
+    parsec_atomic_unlock(&gdata->lock);
+    return ret;
+}
+
+size_t zone_peak_in_use(zone_malloc_t *gdata, int reset)
+{
+    size_t ret;
+    parsec_atomic_lock(&gdata->lock);
+    ret = gdata->unit_size * (size_t)gdata->units_peak;
+    if (reset) {
+        zone_drain_pending_free_locked(gdata);
+        gdata->units_peak = gdata->units_in_use;
     }
     parsec_atomic_unlock(&gdata->lock);
     return ret;
