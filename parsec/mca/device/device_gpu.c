@@ -1457,13 +1457,21 @@ parsec_device_data_reserve_space( parsec_device_gpu_module_t* gpu_device,
                     }
                 }
                 copy_readers_update = PARSEC_DEVICE_DATA_COPY_ATOMIC_SENTINEL;
-                /* Check if this copy is the last dangling reference to the oldmaster. This is safe to do as we own one of the data refcounts. */
-                int do_unlock = oldmaster->super.obj_reference_count != 1;
-                parsec_data_copy_detach(oldmaster, lru_gpu_elem, gpu_device->super.device_index);
-                parsec_atomic_wmb();
-                /* detach could have released the oldmaster if it only had a single refcount */
-                if( do_unlock )
-                    parsec_atomic_unlock( &oldmaster->lock );
+                /* The detach drops the copy's reference to oldmaster, which may be its last one.
+                 * Checking the reference count beforehand cannot tell: the application drops its
+                 * own reference without the lock (parsec_data_discard releases it after unlocking),
+                 * so a count of 2 read here can be 1 by the time of the detach, which then frees
+                 * oldmaster under the lock, and unlocking writes into the freed object (in a
+                 * free-list, the lock overlaps the link to the next free object). Hold a reference
+                 * across the unlock instead. */
+                {
+                    parsec_data_t *held = oldmaster;
+                    PARSEC_OBJ_RETAIN(held);
+                    parsec_data_copy_detach(oldmaster, lru_gpu_elem, gpu_device->super.device_index);
+                    parsec_atomic_wmb();
+                    PARSEC_DATA_UNLOCK(held);
+                    PARSEC_OBJ_RELEASE(held);
+                }
                 if( oldmaster_discarded ) {
                     /* the copy of discarded data is reused: account for it (see above) */
                     parsec_atomic_fetch_dec_int64(&gpu_device->super.nb_discarded);
