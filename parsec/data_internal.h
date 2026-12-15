@@ -112,7 +112,8 @@ PARSEC_DECLSPEC PARSEC_OBJ_CLASS_DECLARATION(parsec_data_copy_t);
 /**
  * Release the host-side memory (device_private) of a discarded host copy
  * (device_index == 0), provided no device-to-host eviction is currently
- * writing into it (cpu_copy->pending_writers == 0). No-op if the copy is not
+ * writing into it (cpu_copy->pending_writers == 0) and nothing reads it (cpu_copy->readers == 0,
+ * e.g., no send in flight from it; the memory then goes with the host copy). No-op if the copy is not
  * discarded. Must be called with the owning parsec_data_t's lock held. Safe
  * to call more than once: release_cb is cleared as soon as it has been
  * invoked once, so this is a no-op on subsequent calls.

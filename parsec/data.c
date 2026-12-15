@@ -445,7 +445,8 @@ int parsec_data_start_transfer_ownership_to_copy(parsec_data_t* data,
     }
 
     if( PARSEC_FLOW_ACCESS_READ & access_mode ) {
-        copy->readers++;
+        /* atomic: readers are also added and removed without the data lock (e.g., by TTG sends) */
+        parsec_atomic_fetch_inc_int32(&copy->readers);
     }
     if( PARSEC_FLOW_ACCESS_WRITE & access_mode ) {
         data->owner_device = (uint8_t)device;
@@ -595,6 +596,9 @@ parsec_data_copy_release_discarded_host_memory( parsec_data_copy_t *cpu_copy )
     assert(0 == cpu_copy->device_index);
     if( !(cpu_copy->flags & PARSEC_DATA_FLAG_DISCARDED) ) return;
     if( cpu_copy->pending_writers > 0 ) return;  /* a device is currently evicting into this buffer */
+    /* a send in flight from the host copy holds a reader and still reads the memory: keep it
+     * (it is freed with the host copy then) */
+    if( parsec_atomic_fetch_add_int32(&cpu_copy->readers, 0) > 0 ) return;
     if( NULL != cpu_copy->release_cb ) {
         cpu_copy->release_cb(cpu_copy, 0);
         cpu_copy->release_cb = NULL;
