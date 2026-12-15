@@ -195,6 +195,12 @@ extern int parsec_device_output;
 extern int parsec_device_skip_empty_events;
 
 /**
+ * Whether the host memory of a copy evicted from a device is released once the copy is
+ * brought back to the device (enabled by default).
+ */
+extern int parsec_device_release_evicted_host;
+
+/**
  * @brief Find the best device to execute the kernel based on the compute
  * capability of the device.
  *

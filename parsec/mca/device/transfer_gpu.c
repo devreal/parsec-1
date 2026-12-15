@@ -405,8 +405,13 @@ int parsec_gpu_complete_w2r_task(parsec_device_gpu_module_t *gpu_device,
             PARSEC_DEBUG_VERBOSE(10, parsec_gpu_output_stream,
                                  "D2H[%d:%s] task %p:%i GPU data copy %p [%p] has a backup in memory",
                                  gpu_device->super.device_index, gpu_device->super.name, (void*)task, i, gpu_copy, gpu_copy->original);
-            if (cpu_copy->release_cb != NULL) {
-                /* the data is used again so release the host copy */
+            /* pending_writers still counts this eviction: another one (from a different
+             * device) writing into the same host memory must finish before it is released */
+            if (parsec_device_release_evicted_host && cpu_copy->release_cb != NULL &&
+                1 == cpu_copy->pending_writers &&
+                0 == parsec_atomic_fetch_add_int32(&cpu_copy->readers, 0)) {
+                /* the data is used again so release the host copy (unless it has readers,
+                 * e.g., a send in flight from it) */
                 cpu_copy->release_cb(cpu_copy, 0);
             }
         } else {

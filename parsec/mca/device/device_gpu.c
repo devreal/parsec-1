@@ -1716,7 +1716,13 @@ parsec_default_gpu_stage_out_collect(parsec_gpu_task_t                  *gtask,
             } else {
                 dir = parsec_device_gpu_transfer_direction_d2h;
                 if (dest->device_private == NULL && dest->alloc_cb != NULL) {
-                    dest->alloc_cb(dest, 0); // allocate on host
+                    /* under the data lock: the application (or another device pushing the same
+                     * data out) may allocate the host memory at the same time, and a second
+                     * allocation replaces the first while a transfer may already target it */
+                    PARSEC_DATA_LOCK(source->original);
+                    if (dest->device_private == NULL && dest->alloc_cb != NULL)
+                        dest->alloc_cb(dest, 0); // allocate on host
+                    PARSEC_DATA_UNLOCK(source->original);
                     PARSEC_DEBUG_VERBOSE(5, parsec_gpu_output_stream,
                                          "GPU[%d:%s]: Allocated host memory for CPU copy %p data %p ptr %p",
                                          src_dev->super.device_index, src_dev->super.name, dest, source->original, dest->device_private);
@@ -2863,9 +2869,13 @@ parsec_device_callback_complete_push(parsec_device_gpu_module_t   *gpu_device,
                 parsec_data_copy_t *cpu_copy = task->data[i].data_out->original->device_copies[0];
                 parsec_data_copy_t *gpu_copy = task->data[i].data_out;
                 parsec_data_t *original = task->data[i].data_out->original;
-                /* release host memory if requested */
-                if (cpu_copy->device_private != NULL &&
-                    cpu_copy->release_cb != NULL) {
+                /* release host memory if requested, unless someone still reads it (e.g., a
+                 * send in flight from the host copy, which holds a reader until it completes) */
+                if (parsec_device_release_evicted_host &&
+                    cpu_copy->device_private != NULL &&
+                    cpu_copy->release_cb != NULL &&
+                    0 == cpu_copy->pending_writers &&  /* no eviction is writing into it */
+                    0 == parsec_atomic_fetch_add_int32(&cpu_copy->readers, 0)) {
                     bool may_release = true;
                     /* check if there are any other device copies */
                     for (uint32_t i = 1; i < parsec_nb_devices; ++i) {
