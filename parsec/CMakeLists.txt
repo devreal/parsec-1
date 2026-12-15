@@ -360,6 +360,7 @@ install(FILES
         ${CMAKE_CURRENT_SOURCE_DIR}/datarepo.h
         ${CMAKE_CURRENT_SOURCE_DIR}/mempool.h
         ${CMAKE_CURRENT_SOURCE_DIR}/data_internal.h
+        ${CMAKE_CURRENT_SOURCE_DIR}/data_lock_check.h
         ${CMAKE_CURRENT_SOURCE_DIR}/arena.h
         ${CMAKE_CURRENT_SOURCE_DIR}/include/parsec/execution_stream.h
         ${CMAKE_CURRENT_SOURCE_DIR}/parsec_internal.h

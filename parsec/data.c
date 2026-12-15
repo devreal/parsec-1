@@ -301,10 +301,10 @@ int parsec_data_transfer_ownership_to_copy(parsec_data_t* data,
                                            uint8_t access_mode)
 {
     int transfer_required;
-    parsec_atomic_lock(&data->lock);
+    PARSEC_DATA_LOCK(data);
     transfer_required = parsec_data_start_transfer_ownership_to_copy(data, device, access_mode);
     parsec_data_end_transfer_ownership_to_copy(data, device, access_mode);
-    parsec_atomic_unlock(&data->lock);
+    PARSEC_DATA_UNLOCK(data);
     return transfer_required;
 }
 
@@ -609,7 +609,7 @@ parsec_data_discard( parsec_data_t *data )
     if (NULL == data) return;
 
     /* lock the data so it's safe to touch the flags */
-    parsec_atomic_lock( &data->lock );
+    PARSEC_DATA_LOCK(data);
 
     /**
      * Mark the host copy as discarded
@@ -663,7 +663,7 @@ parsec_data_discard( parsec_data_t *data )
     }
 
     /* unlock before releasing our references */
-    parsec_atomic_unlock( &data->lock );
+    PARSEC_DATA_UNLOCK(data);
 
     /* release the reference the application held */
     PARSEC_OBJ_RELEASE(data);

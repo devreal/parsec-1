@@ -120,6 +120,22 @@ PARSEC_DECLSPEC PARSEC_OBJ_CLASS_DECLARATION(parsec_data_copy_t);
 void
 parsec_data_copy_release_discarded_host_memory( parsec_data_copy_t *cpu_copy );
 
+/**
+ * PARSEC_DATA_LOCK / PARSEC_DATA_TRYLOCK / PARSEC_DATA_UNLOCK: the lock of a parsec_data_t. With
+ * PARSEC_DEBUG_DATA_LOCKS (on unless defined to 0) they check first that the data is still alive
+ * (data_lock_check.h).
+ */
+#if !defined(PARSEC_DEBUG_DATA_LOCKS)
+#define PARSEC_DEBUG_DATA_LOCKS 1
+#endif
+#if PARSEC_DEBUG_DATA_LOCKS
+#include "parsec/data_lock_check.h"
+#else
+#define PARSEC_DATA_LOCK(DATA)    parsec_atomic_lock(&(DATA)->lock)
+#define PARSEC_DATA_TRYLOCK(DATA) parsec_atomic_trylock(&(DATA)->lock)
+#define PARSEC_DATA_UNLOCK(DATA)  parsec_atomic_unlock(&(DATA)->lock)
+#endif
+
 /** @} */
 
 #endif  /* DATA_INTERNAL_H_HAS_BEEN_INCLUDED */
