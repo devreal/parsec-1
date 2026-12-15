@@ -59,6 +59,9 @@ int mpi_no_thread_send_active_message(parsec_comm_engine_t *comm_engine,
 
 int mpi_no_thread_progress(parsec_comm_engine_t *comm_engine);
 
+/* a summary of the state of the comm engine into buf, for hang reports */
+size_t parsec_mpi_funnelled_summary(char *buf, size_t len);
+
 int mpi_no_thread_enable(parsec_comm_engine_t *comm_engine);
 int mpi_no_thread_disable(parsec_comm_engine_t *comm_engine);
 

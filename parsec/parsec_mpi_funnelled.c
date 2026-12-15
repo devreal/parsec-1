@@ -128,10 +128,15 @@ static int mpi_funnelled_tag_unregister_unsafe_internal(parsec_ce_tag_t tag);
  * For dynamic tags, there will be a total of MAX_DYNAMIC_REQ_RANGE
  * spots in the request array.
  */
-#define MAX_DYNAMIC_REQ_RANGE 30 /* according to current implementation */
-#define MAX_NUM_RECV_REQ_IN_ARRAY 15
+/* The dynamic requests in flight at a time: receives (GETs into this process) and sends
+ * (payloads out of it, PUTs and replies to GETs) each have a cap; active messages fill the
+ * slots left. Set with runtime_comm_mpi_max_recv_req / runtime_comm_mpi_max_send_req. */
+static int mpi_funnelled_max_recv_req = 15;
+static int mpi_funnelled_max_send_req = 15;
+#define MAX_DYNAMIC_REQ_RANGE (mpi_funnelled_max_recv_req + mpi_funnelled_max_send_req)
+#define MAX_NUM_RECV_REQ_IN_ARRAY mpi_funnelled_max_recv_req
 #define EACH_STATIC_REQ_RANGE 512 /* for each registered tag */
-#define MAX_NUM_SEND_REQ_IN_ARRAY 15
+#define MAX_NUM_SEND_REQ_IN_ARRAY mpi_funnelled_max_send_req
 
 typedef enum parsec_ce_tag_status_e {
     PARSEC_CE_TAG_STATUS_INACTIVE = 1,
@@ -241,6 +246,11 @@ static int current_size_of_total_reqs = 0;
 static int mpi_funnelled_last_active_req = 0;
 static _Atomic int mpi_funnelled_num_recv_req_in_arr = 0;
 static _Atomic int mpi_funnelled_num_send_req_in_arr = 0;
+/** The first position of the dynamic requests in the arrays (the static AM requests come first) */
+static int mpi_funnelled_first_dynamic_req = 0;
+/* the steps of a GET, on the process that issues it and on its source (for hang reports) */
+static _Atomic unsigned long mpi_funnelled_gets_queued = 0, mpi_funnelled_gets_posted = 0, mpi_funnelled_gets_done = 0;
+static _Atomic unsigned long mpi_funnelled_replies_queued = 0, mpi_funnelled_replies_posted = 0, mpi_funnelled_replies_done = 0;
 
 #if defined(PARSEC_HAVE_MPI_OVERTAKE)
 static int parsec_param_enable_mpi_overtake = 1;
@@ -263,6 +273,10 @@ typedef struct mpi_funnelled_dynamic_req_s {
     MPI_Request request;
     mpi_funnelled_callback_t cb;
     int post_isend;
+    /* a GET whose receive is posted (and whose handshake, post_am, is sent) only once
+     * the request gets a slot in the array of active requests */
+    int post_irecv;
+    struct mpi_funnelled_dynamic_req_s *post_am;
     /* fields used for thread-shifting */
     int tag;
     int length;
@@ -286,6 +300,29 @@ PARSEC_OBJ_CLASS_INSTANCE(mpi_funnelled_dynamic_req_t, parsec_list_item_t,
 #define DYNAMIC_REQ_PAYLOAD_SIZE ((int)(DYNAMIC_REQ_SIZE - DYNAMIC_REQ_PAYLOAD_OFFSET))
 
 static bool static_assert_dynamic_req[DYNAMIC_REQ_PAYLOAD_SIZE] __attribute__((unused)); // check that it's positive
+
+static mpi_funnelled_dynamic_req_t *
+mpi_no_thread_prepare_active_message(parsec_comm_engine_t *ce,
+                                     parsec_ce_tag_t tag,
+                                     int remote,
+                                     void *header, size_t header_size,
+                                     void *payload, size_t payload_size);
+
+/* The communicators of the engine inherit the error handler of the one they are duplicated
+ * from, which may return errors (MADNESS sets MPI_ERRORS_RETURN): a failed call then leaves a
+ * null request behind that never completes, and the transfer hangs silently. Report and abort. */
+static void mpi_funnelled_check(int rc, const char *what, const void *buf, long count, int peer, int tag)
+{
+    if (MPI_SUCCESS == rc) return;
+    char err[MPI_MAX_ERROR_STRING];
+    int len = 0, rank = -1;
+    if (MPI_SUCCESS != MPI_Error_string(rc, err, &len)) snprintf(err, sizeof(err), "error %d", rc);
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    fprintf(stderr, "PaRSEC comm engine: rank %d: %s failed: %s (buffer %p, count %ld, peer %d, tag %d)\n",
+            rank, what, err, buf, count, peer, tag);
+    fflush(stderr);
+    abort();
+}
 
 static int
 mpi_no_thread_send_active_message_impl(parsec_comm_engine_t *ce,
@@ -327,13 +364,16 @@ typedef struct mpi_funnelled_handshake_info_s {
 
 static inline mpi_funnelled_dynamic_req_t *
 allocate_dynamic_req() {
+    mpi_funnelled_dynamic_req_t *req;
 #ifdef PARSEC_DYNAMIC_REQ_MALLOC
-    mpi_funnelled_dynamic_req_t *req = (mpi_funnelled_dynamic_req_t *)malloc(DYNAMIC_REQ_SIZE);
-    assert(req != NULL);
-    return req;
+    req = (mpi_funnelled_dynamic_req_t *)malloc(DYNAMIC_REQ_SIZE);
 #else
-    return (mpi_funnelled_dynamic_req_t *)parsec_thread_mempool_allocate(mpi_funnelled_dynamic_req_mempool->thread_mempools);
+    req = (mpi_funnelled_dynamic_req_t *)parsec_thread_mempool_allocate(mpi_funnelled_dynamic_req_mempool->thread_mempools);
 #endif
+    assert(req != NULL);
+    req->post_irecv = 0;
+    req->post_am = NULL;
+    return req;
 }
 
 static inline void release_dynamic_req(mpi_funnelled_dynamic_req_t* req) {
@@ -422,25 +462,22 @@ mpi_funnelled_internal_get_am_callback(parsec_comm_engine_t *ce,
 
     mpi_funnelled_handshake_info_t *handshake_info = (mpi_funnelled_handshake_info_t *) msg;
     mpi_funnelled_callback_t *cb;
-    MPI_Request request;
 
     /* This rank sent it's mem_reg in the activation msg, which is being
      * sent back as rreg of the msg */
     mpi_funnelled_mem_reg_handle_t *remote_memory_handle = (mpi_funnelled_mem_reg_handle_t *) (handshake_info->remote_memory_handle); /* This is the memory handle of the remote(our) side */
 
-    TRACE_SENDRECV_INFO(parsec_mpi_isend_start_key, handshake_info->tag, remote_memory_handle->count, src);
-    MPI_Isend(remote_memory_handle->mem, remote_memory_handle->count, remote_memory_handle->datatype,
-              src, handshake_info->tag, parsec_ce_mpi_comm, &request);
-    TRACE(parsec_mpi_isend_end_key);
-
     mpi_funnelled_dynamic_req_t *item = NULL;
 
     DEBUG("GET_AM SEND proc %d tag %d size %d\n", src, handshake_info->tag, remote_memory_handle->count);
 
+    /* The Isend is posted when the request gets a slot in the array of active requests
+     * (mpi_no_thread_push_posted_req), so that at most MAX_NUM_SEND_REQ_IN_ARRAY payloads
+     * are on the wire from this process at a time. */
     item = allocate_dynamic_req();
     assert(item != NULL);
-    item->post_isend = 0;
-    item->request = request;
+    item->post_isend = 1;
+    item->request = MPI_REQUEST_NULL;
     cb = &item->cb;
 
     /* we(the remote side) requested the source to forward us callback data that will be passed
@@ -470,6 +507,7 @@ mpi_funnelled_internal_get_am_callback(parsec_comm_engine_t *ce,
     cb->onesided.size = remote_memory_handle->count;
 
 
+    mpi_funnelled_replies_queued++;
     pthread_mutex_lock(&array_of_requests_mtx);
     parsec_list_nolock_push_back(&mpi_funnelled_dynamic_sendreq_fifo,
                                     (parsec_list_item_t *)item);
@@ -686,6 +724,15 @@ static int mpi_funneled_init_once(parsec_context_t* context)
     parsec_mca_param_reg_int_name("mpi", "num_workers",
                                   "The number of worker threads dedicated to handling communication callbacks.",
                                   false, false, 0, &num_workers);
+
+    parsec_mca_param_reg_int_name("runtime", "comm_mpi_max_recv_req",
+                                  "The number of transfers into this process (GETs) in flight at a time.",
+                                  false, false, mpi_funnelled_max_recv_req, &mpi_funnelled_max_recv_req);
+    if( mpi_funnelled_max_recv_req < 1 ) mpi_funnelled_max_recv_req = 1;
+    parsec_mca_param_reg_int_name("runtime", "comm_mpi_max_send_req",
+                                  "The number of payload transfers out of this process in flight at a time.",
+                                  false, false, mpi_funnelled_max_send_req, &mpi_funnelled_max_send_req);
+    if( mpi_funnelled_max_send_req < 1 ) mpi_funnelled_max_send_req = 1;
 
     PARSEC_OBJ_CONSTRUCT(&worklist, parsec_list_t);
 
@@ -995,6 +1042,7 @@ static int parsec_ce_rebuild_am_requests(void)
     array_of_requests = tmp_array_req;
 
     mpi_funnelled_last_active_req = idx;
+    mpi_funnelled_first_dynamic_req = idx;
 
     current_size_of_total_reqs = size_of_total_reqs;
     assert((idx + MAX_DYNAMIC_REQ_RANGE) == current_size_of_total_reqs);
@@ -1218,26 +1266,22 @@ mpi_no_thread_get(parsec_comm_engine_t *ce,
                                                                          do not pass the while handle */
     handshake_info.cb_fn = r_tag; /* This is what the other side has passed to us to invoke when the GET is done */
 
-    /* Send AM to src to post Isend on this tag */
-    /* this is blocking, so using data on stack is not a problem */
-    mpi_no_thread_send_active_message_impl(ce, PARSEC_CE_MPI_FUNNELLED_GET_TAG_INTERNAL, remote,
-                                           &handshake_info, sizeof(mpi_funnelled_handshake_info_t),
-                                           r_cb_data, r_cb_data_size);
-
-    MPI_Request request;
-    TRACE_SENDRECV_INFO(parsec_mpi_irecv_start_key, tag, source_memory_handle->count, remote);
-    MPI_Irecv((char*)source_memory_handle->mem + ldispl, source_memory_handle->count, source_memory_handle->datatype,
-              remote, tag, parsec_ce_mpi_comm, &request);
-    TRACE(parsec_mpi_irecv_end_key);
-
-
+    /* The handshake asking the source to post its Isend, and the Irecv the data lands in,
+     * are posted only when the request gets a slot in the array of active requests
+     * (mpi_no_thread_push_posted_req): at most MAX_NUM_RECV_REQ_IN_ARRAY transfers into
+     * this process are in flight at a time, however many GETs the upper layer issues.
+     * The handshake copies the data on the stack, so it can be prepared here. */
     mpi_funnelled_dynamic_req_t *item = NULL;
     DEBUG("GET RECV proc %d tag %d size %d\n", remote, tag, source_memory_handle->count);
 
     item = allocate_dynamic_req();
     assert(NULL != item);
     item->post_isend = 0;
-    item->request = request;
+    item->post_irecv = 1;
+    item->post_am = mpi_no_thread_prepare_active_message(ce, PARSEC_CE_MPI_FUNNELLED_GET_TAG_INTERNAL, remote,
+                                                         &handshake_info, sizeof(mpi_funnelled_handshake_info_t),
+                                                         r_cb_data, r_cb_data_size);
+    item->request = MPI_REQUEST_NULL;
     cb = &item->cb;
 
     cb->cb_data  = l_cb_data;
@@ -1257,6 +1301,7 @@ mpi_no_thread_get(parsec_comm_engine_t *ce,
     cb->onesided.remote = remote;
     cb->onesided.tag = tag;
 
+    mpi_funnelled_gets_queued++;
     pthread_mutex_lock(&array_of_requests_mtx);
     parsec_list_nolock_push_back(&mpi_funnelled_dynamic_recvreq_fifo, (parsec_list_item_t *)item);
     pthread_mutex_unlock(&array_of_requests_mtx);
@@ -1273,12 +1318,12 @@ mpi_no_thread_send_active_message(parsec_comm_engine_t *ce,
     return mpi_no_thread_send_active_message_impl(ce, tag, remote, NULL, 0, addr, size);
 }
 
-int
-mpi_no_thread_send_active_message_impl(parsec_comm_engine_t *ce,
-                                       parsec_ce_tag_t tag,
-                                       int remote,
-                                       void *header, size_t header_size,
-                                       void *payload, size_t payload_size)
+static mpi_funnelled_dynamic_req_t *
+mpi_no_thread_prepare_active_message(parsec_comm_engine_t *ce,
+                                     parsec_ce_tag_t tag,
+                                     int remote,
+                                     void *header, size_t header_size,
+                                     void *payload, size_t payload_size)
 {
     (void) ce;
     mpi_funnelled_tag_t *tag_struct = &parsec_mpi_funnelled_array_of_registered_tags[tag];
@@ -1329,6 +1374,18 @@ mpi_no_thread_send_active_message_impl(parsec_comm_engine_t *ce,
     cb->cb_type.sendam.tag = tag;
     cb->cb_type.sendam.remote = remote;
 
+    return item;
+}
+
+int
+mpi_no_thread_send_active_message_impl(parsec_comm_engine_t *ce,
+                                       parsec_ce_tag_t tag,
+                                       int remote,
+                                       void *header, size_t header_size,
+                                       void *payload, size_t payload_size)
+{
+    mpi_funnelled_dynamic_req_t *item =
+        mpi_no_thread_prepare_active_message(ce, tag, remote, header, header_size, payload, payload_size);
 
     /* need to take the lock here */
     pthread_mutex_lock(&array_of_requests_mtx);
@@ -1433,7 +1490,6 @@ mpi_no_thread_push_posted_req(parsec_comm_engine_t *ce)
             MPI_Comm comm;
             MPI_Datatype dtype;
             const char *type;
-            assert(item->cb.type != MPI_FUNNELLED_TYPE_ONESIDED_MIMIC_AM);
             if (item->cb.type == MPI_FUNNELLED_TYPE_SENDAM) {
                 tag = item->cb.cb_type.sendam.tag;
                 count = item->cb.cb_type.sendam.size;
@@ -1441,7 +1497,7 @@ mpi_no_thread_push_posted_req(parsec_comm_engine_t *ce)
                 ptr = item->cb.cb_data;
                 comm = parsec_ce_mpi_am_comm[tag];
                 dtype = MPI_BYTE;
-                type = "AM";
+                type = "AM Isend";
             } else {
                 mpi_funnelled_mem_reg_handle_t *ldata = (mpi_funnelled_mem_reg_handle_t *) item->cb.onesided.lreg;
                 tag = item->cb.onesided.tag;
@@ -1450,17 +1506,35 @@ mpi_no_thread_push_posted_req(parsec_comm_engine_t *ce)
                 ptr = (char *)ldata->mem + item->cb.onesided.ldispl;
                 comm = parsec_ce_mpi_comm;
                 dtype = ldata->datatype;
-                type = "ONESIDED";
+                type = item->cb.type == MPI_FUNNELLED_TYPE_ONESIDED_MIMIC_AM ? "GET reply Isend" : "ONESIDED Isend";
             }
             (void)type; // avoid unused variable warning
             TRACE_SENDRECV_INFO(parsec_mpi_isend_start_key, tag, count, remote);
-            MPI_Isend(ptr, count, dtype, remote, tag, comm, &item->request);
+            mpi_funnelled_check(MPI_Isend(ptr, count, dtype, remote, tag, comm, &item->request),
+                                type, ptr, count, remote, tag);
+            if (item->cb.type == MPI_FUNNELLED_TYPE_ONESIDED_MIMIC_AM) mpi_funnelled_replies_posted++;
             DEBUG("PUSH SEND %s to %d tag %d size %d pos %d req %p\n", type, remote, tag, count, pos, item->request);
             //MPI_Isend((char *)ldata->mem + item->cb.onesided.ldispl, ldata->count,
             //          ldata->datatype, item->cb.onesided.remote, item->cb.onesided.tag, parsec_ce_mpi_comm,
             //          &item->request);
             TRACE(parsec_mpi_isend_end_key);
             pthread_mutex_lock(&array_of_requests_mtx);
+        } else if (item->post_irecv) {
+            /* a deferred GET: post the receive, then the handshake that makes the source send */
+            pthread_mutex_unlock(&array_of_requests_mtx);
+            mpi_funnelled_mem_reg_handle_t *ldata = (mpi_funnelled_mem_reg_handle_t *) item->cb.onesided.lreg;
+            TRACE_SENDRECV_INFO(parsec_mpi_irecv_start_key, item->cb.onesided.tag, ldata->count, item->cb.onesided.remote);
+            mpi_funnelled_check(MPI_Irecv((char*)ldata->mem + item->cb.onesided.ldispl, ldata->count, ldata->datatype,
+                                          item->cb.onesided.remote, item->cb.onesided.tag, parsec_ce_mpi_comm, &item->request),
+                                "GET Irecv", (char*)ldata->mem + item->cb.onesided.ldispl, ldata->count,
+                                item->cb.onesided.remote, item->cb.onesided.tag);
+            TRACE(parsec_mpi_irecv_end_key);
+            mpi_funnelled_gets_posted++;
+            DEBUG("PUSH GET RECV proc %d tag %d size %d pos %d req %p\n", item->cb.onesided.remote, item->cb.onesided.tag, ldata->count, pos, item->request);
+            pthread_mutex_lock(&array_of_requests_mtx);
+            item->post_irecv = 0;
+            parsec_list_nolock_push_front(&mpi_funnelled_dynamic_sendamreq_fifo, (parsec_list_item_t *)item->post_am);
+            item->post_am = NULL;
         } else {
             DEBUG("PUSH %s proc %d tag %d size %zu pos %d req %p\n", (item->cb.is_dynamic_send) ? "SEND" : "RECV", item->cb.onesided.remote, item->cb.onesided.tag, item->cb.onesided.size, pos, item->request);
 		}
@@ -1500,8 +1574,21 @@ mpi_no_thread_progress(parsec_comm_engine_t *ce)
         mpi_funnelled_dynamic_req_t *item;
         mpi_funnelled_dynamic_req_t *ring = NULL;
 
-        MPI_Testsome(last_active_req, requests,
-                     &outcount, array_of_indices, array_of_statuses);
+        int trc = MPI_Testsome(last_active_req, requests,
+                               &outcount, array_of_indices, array_of_statuses);
+        if (MPI_SUCCESS != trc) {
+            if (MPI_ERR_IN_STATUS == trc) {
+                for (int e = 0; e < outcount; e++) {
+                    if (MPI_SUCCESS == array_of_statuses[e].MPI_ERROR) continue;
+                    mpi_funnelled_callback_t *ecb = array_of_callbacks[array_of_indices[e]];
+                    char what[64];
+                    snprintf(what, sizeof(what), "request (type %d) at position %d", (int)ecb->type, array_of_indices[e]);
+                    mpi_funnelled_check(array_of_statuses[e].MPI_ERROR, what, NULL, -1,
+                                        array_of_statuses[e].MPI_SOURCE, array_of_statuses[e].MPI_TAG);
+                }
+            }
+            mpi_funnelled_check(trc, "MPI_Testsome", NULL, last_active_req, -1, -1);
+        }
 
         if(0 == outcount) {
             goto feed_more_work;  /* can we push some more work? */
@@ -1536,10 +1623,12 @@ mpi_no_thread_progress(parsec_comm_engine_t *ce)
             DEBUG("COMPLETE %s rank %d proc %d tag %d\n", type, rank, proc, tag);
             if (cb->is_dynamic_recv) {
                 int cnt = --mpi_funnelled_num_recv_req_in_arr;
+                mpi_funnelled_gets_done++;
                 DEBUG("COMPLETE DYNAMIC RECV cnt %d\n", cnt);
                 assert(cnt >= 0);
             } else if (cb->type == MPI_FUNNELLED_TYPE_ONESIDED_MIMIC_AM) {
                 int cnt = --mpi_funnelled_num_send_req_in_arr;
+                mpi_funnelled_replies_done++;
                 DEBUG("COMPLETE MIMIC AM cnt %d\n", cnt);
                 assert(cnt >= 0);
             }
@@ -1849,4 +1938,73 @@ mpi_no_thread_can_push_more(parsec_comm_engine_t *ce)
 
     /* Do we have room to post more requests? */
     return mpi_funnelled_last_active_req < current_size_of_total_reqs;
+}
+
+/* the kind of a dynamic request, for parsec_mpi_funnelled_summary */
+static const char *mpi_funnelled_req_kind(const mpi_funnelled_callback_t *cb)
+{
+    switch (cb->type) {
+    case MPI_FUNNELLED_TYPE_SENDAM: return "am-send";
+    case MPI_FUNNELLED_TYPE_ONESIDED_MIMIC_AM: return "get-reply";
+    case MPI_FUNNELLED_TYPE_ONESIDED: return cb->is_dynamic_recv ? "get-recv" : "put-send";
+    default: return "other";
+    }
+}
+
+static size_t mpi_funnelled_req_describe(char *buf, size_t len, const mpi_funnelled_callback_t *cb)
+{
+    int remote = cb->type == MPI_FUNNELLED_TYPE_SENDAM ? cb->cb_type.sendam.remote : cb->onesided.remote;
+    int tag = cb->type == MPI_FUNNELLED_TYPE_SENDAM ? (int)cb->cb_type.sendam.tag : cb->onesided.tag;
+    long size = cb->type == MPI_FUNNELLED_TYPE_SENDAM ? (long)cb->cb_type.sendam.size : (long)cb->onesided.size;
+    int n = snprintf(buf, len, "%s peer %d tag %d size %ld", mpi_funnelled_req_kind(cb), remote, tag, size);
+    return n < 0 ? 0 : ((size_t)n >= len ? len - 1 : (size_t)n);
+}
+
+/**
+ * A summary of the state of the comm engine into buf (for hang reports): the active dynamic
+ * requests, the requests waiting for a slot, and the steps of the GETs so far.
+ * Reads the request arrays under their lock; the comm thread may be in MPI meanwhile.
+ */
+size_t parsec_mpi_funnelled_summary(char *buf, size_t len)
+{
+    size_t pos = 0;
+#define SUMMARY_PRINT(...) do { if (pos < len) { int _n = snprintf(buf + pos, len - pos, __VA_ARGS__); \
+                                if (_n > 0) pos += ((size_t)_n < len - pos) ? (size_t)_n : len - pos - 1; } } while (0)
+    if (NULL == buf || 0 == len) return 0;
+    buf[0] = '\0';
+    pthread_mutex_lock(&array_of_requests_mtx);
+    int first = mpi_funnelled_first_dynamic_req, last = mpi_funnelled_last_active_req;
+    SUMMARY_PRINT("comm: active dynamic requests %d (positions %d..%d of %d), gets in the array %d/%d, payload sends %d/%d\n",
+                  last - first, first, last, current_size_of_total_reqs,
+                  (int)mpi_funnelled_num_recv_req_in_arr, MAX_NUM_RECV_REQ_IN_ARRAY,
+                  (int)mpi_funnelled_num_send_req_in_arr, MAX_NUM_SEND_REQ_IN_ARRAY);
+    SUMMARY_PRINT("comm: gets queued %lu posted %lu done %lu; replies to gets queued %lu posted %lu done %lu\n",
+                  (unsigned long)mpi_funnelled_gets_queued, (unsigned long)mpi_funnelled_gets_posted,
+                  (unsigned long)mpi_funnelled_gets_done, (unsigned long)mpi_funnelled_replies_queued,
+                  (unsigned long)mpi_funnelled_replies_posted, (unsigned long)mpi_funnelled_replies_done);
+    for (int i = first; i < last; i++) {
+        mpi_funnelled_callback_t *cb = array_of_callbacks[i];
+        SUMMARY_PRINT("  active [%d] ", i);
+        if (pos < len) pos += mpi_funnelled_req_describe(buf + pos, len - pos, cb);
+        SUMMARY_PRINT(" request %s\n", MPI_REQUEST_NULL == array_of_requests[i] ? "null" : "set");
+    }
+    parsec_list_t *fifos[3] = { &mpi_funnelled_dynamic_recvreq_fifo, &mpi_funnelled_dynamic_sendreq_fifo,
+                                &mpi_funnelled_dynamic_sendamreq_fifo };
+    const char *names[3] = { "gets", "payload sends", "AMs" };
+    for (int f = 0; f < 3; f++) {
+        int n = 0;
+        PARSEC_LIST_NOLOCK_ITERATOR(fifos[f], it, {
+            mpi_funnelled_dynamic_req_t *item = (mpi_funnelled_dynamic_req_t *)it;
+            if (n < 32) {
+                SUMMARY_PRINT("  waiting %s: ", names[f]);
+                if (pos < len) pos += mpi_funnelled_req_describe(buf + pos, len - pos, &item->cb);
+                SUMMARY_PRINT(" post_isend %d post_irecv %d\n", item->post_isend, item->post_irecv);
+            }
+            n++;
+        });
+        if (n > 0) SUMMARY_PRINT("  waiting %s: %d in all\n", names[f], n);
+    }
+    pthread_mutex_unlock(&array_of_requests_mtx);
+#undef SUMMARY_PRINT
+    return pos;
 }
